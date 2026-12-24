@@ -28,13 +28,14 @@
     {"name": "GPU Flowthru Top", "box": [-55, 45, -88, 25, 218, 232]},
     {"name": "GPU Glass Window", "box": [-74, -64, -88, 210, 192, 222]},
     {"name": "GPU MB Window",    "box": [56, 66, -88, 210, 192, 222]},
-    {"name": "PSU Interior",     "box": [-68, 70, 69, 218, 25, 101]}
+    {"name": "PSU Interior",     "box": [-68, 70, 69, 218, 25, 101]},
+    {"name": "PSU Exhaust Grille", "box": [-68, 70, 216, 227, 30, 101]}
   ],
   "late_solids": [],
   "hoses": [],
   "porous_zones": [
-    {"name": "gpu_fins", "box": [-69, 61, -88, 210, 185, 222], "K": [3.2, 0.0, 2.0], "L": 0.062, "D": [110.0, 20000.0, 110.0], "hx": {"id": "gpu", "watts": 350, "ua": 95}, "color": [126, 134, 146]},
-    {"name": "cpu_tower", "box": [-68, 68, 60, 178, 270, 396], "K": [20000.0, 3.2, 20000.0], "L": 0.118, "D": [20000.0, 140.0, 20000.0], "hx": {"id": "cpu", "watts": 150, "ua": 78}, "color": [140, 148, 160]}
+    {"name": "gpu_fins", "box": [-69, 61, -88, 210, 185, 222], "K": [3.2, 0.0, 2.0], "L": 0.062, "D": [110.0, 20000.0, 110.0], "hx": {"id": "gpu", "watts": 350, "ua": 95, "u_ref": 0.72}, "color": [126, 134, 146]},
+    {"name": "cpu_tower", "box": [-68, 68, 60, 178, 270, 396], "K": [20000.0, 3.2, 20000.0], "L": 0.118, "D": [20000.0, 140.0, 20000.0], "hx": {"id": "cpu", "watts": 150, "ua": 78, "u_ref": 0.42}, "color": [140, 148, 160]}
   ],
   "heat_sources": [
     {"id": "board", "watts": 35, "box": [60, 82, -10, 222, 118, 420]},
@@ -50,7 +51,8 @@
     {"id": "cpu_fan",  "name": "CPU空冷ファン", "group": "cpu_fan", "axis": 1, "dir": 1, "center": [-5, 46, 333], "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 120.0, "pmax": 38.0, "rpm0": 1850, "rpm": 1350, "noise_db": 24.0, "sgn": -1, "reversible": false},
     {"id": "gpu0",     "name": "GPUファン前",  "group": "gpu",   "axis": 2, "dir": 1, "center": [-4, -42, 173],   "size": 100, "bore": 95,  "hub": 36, "thick": 17, "qmax": 58.0,  "pmax": 22.0, "rpm0": 1800, "rpm": 1500, "noise_db": 27.0, "sgn": -1, "reversible": false, "exclude_from_case_noise": true, "clear_through": 8},
     {"id": "gpu1",     "name": "GPUファン中",  "group": "gpu",   "axis": 2, "dir": 1, "center": [-4, 60, 173],    "size": 100, "bore": 95,  "hub": 36, "thick": 17, "qmax": 58.0,  "pmax": 22.0, "rpm0": 1800, "rpm": 1500, "noise_db": 27.0, "sgn": 1,  "reversible": false, "exclude_from_case_noise": true, "clear_through": 8},
-    {"id": "gpu2",     "name": "GPUファン後",  "group": "gpu",   "axis": 2, "dir": 1, "center": [-4, 162, 173],   "size": 100, "bore": 95,  "hub": 36, "thick": 17, "qmax": 58.0,  "pmax": 22.0, "rpm0": 1800, "rpm": 1500, "noise_db": 27.0, "sgn": -1, "reversible": false, "exclude_from_case_noise": true, "clear_through": 8}
+    {"id": "gpu2",     "name": "GPUファン後",  "group": "gpu",   "axis": 2, "dir": 1, "center": [-4, 162, 173],   "size": 100, "bore": 95,  "hub": 36, "thick": 17, "qmax": 58.0,  "pmax": 22.0, "rpm0": 1800, "rpm": 1500, "noise_db": 27.0, "sgn": -1, "reversible": false, "exclude_from_case_noise": true, "clear_through": 8},
+    {"id": "psu",      "name": "電源ファン",    "group": "psu",   "axis": 2, "dir": 1, "center": [0, 140, 38],    "size": 140, "bore": 134, "hub": 48, "thick": 24, "qmax": 115.0, "pmax": 16.0, "rpm0": 1400, "rpm": 800, "noise_db": 20.0, "sgn": -1, "reversible": false, "exclude_from_case_noise": true, "clear_through": 18}
   ],
   "probes": {
     "rad_in": [-65, 65, 25, 45, 270, 396],

@@ -3,15 +3,12 @@ Headless CLI runner for OpenAirflow Studio.
 Run any JSON PC profile on GPU, print all-component thermal/flow diagnostics,
 and export a 3D viewer-ready .air file into results/.
 """
-import argparse, json, subprocess, sys, time
+import argparse, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "studio"))
-from profile_engine import (
-    load_profile, build_from_profile, read_out, analyze_profile,
-    export_air_profile, GPU_EXE
-)
+from profile_engine import load_profile, simulate, export_air_profile, GPU_EXE
 
 
 def parse_kv(s):
@@ -28,8 +25,8 @@ def parse_kv(s):
 def main():
     ap = argparse.ArgumentParser(description="Run OpenAirflow GPU Thermal-Fluid simulation for any PC profile.")
     ap.add_argument("--profile", required=True, help="Path to profile JSON (e.g. profiles/atx_mesh_aircooled.json)")
-    ap.add_argument("--dx", type=float, default=5.0, help="Grid resolution in mm (5.0=fast, 4.0=fine, 2.5=ultra)")
-    ap.add_argument("--seconds", type=float, default=9.0, help="Physical simulation time in seconds")
+    ap.add_argument("--dx", type=float, default=4.0, help="Grid resolution in mm (4.0=normal, 3.0=fine, 2.5=final; above 4 is only a rough look)")
+    ap.add_argument("--seconds", type=float, default=10.0, help="Physical simulation time in seconds")
     ap.add_argument("--tag", default="run", help="Output tag name")
     ap.add_argument("--name", default="", help="Human-readable title in .air metadata")
     ap.add_argument("--rpm", default="", help="Override RPMs: e.g. top=1150,rear=1450,cover_f=0,cover_r=0")
@@ -56,28 +53,19 @@ def main():
         if k in prof.get("baffle_modules", {}):
             baffles.extend(prof["baffle_modules"][k]["primitives"])
 
-    wd = ROOT / "runs"
-    wd.mkdir(parents=True, exist_ok=True)
-    c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir = build_from_profile(
-        prof, dx=args.dx, rpm_overrides=rpm_ov, dir_overrides=dir_ov, watts_overrides=w_ov, baffles=baffles or None
-    )
-    bin_fn = wd / f"{args.tag}.bin"
-    out_fn = wd / f"{args.tag}.out"
-    c.write(bin_fn)
-
-    steps = int(round(args.seconds / (c.dx / c.us)))
-    avg_start = int(round(steps * 0.65))
-    print(f"Running [{prof['name']}] dx={args.dx}mm ({c.sh[2]}x{c.sh[1]}x{c.sh[0]} = {c.fl.size/1e6:.2f}M cells, {steps:,} steps)...", flush=True)
+    print(f"Running [{prof['name']}] dx={args.dx}mm, {args.seconds:g}s ...", flush=True)
     t0 = time.time()
-    pr = subprocess.run([str(GPU_EXE), str(bin_fn), str(out_fn), str(steps), str(avg_start), "-"], capture_output=True, text=True)
-    if pr.returncode != 0:
-        sys.exit(f"GPU solver failed:\n{pr.stdout}\n{pr.stderr}")
-    print(pr.stdout.strip())
-    r = read_out(out_fn, rho=float(prof.get("rho", 1.19)))
-    o = analyze_profile(prof, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir)
-    print(f"Done in {time.time() - t0:.1f}s | heat_err={o['heat_err']*100:.1f}% | noise={o['noise_db']:.1f}dB ({o['sum_rpm']} rpm)")
+    o, x = simulate(prof, dx=args.dx, seconds=args.seconds, tag=args.tag, rpm_overrides=rpm_ov,
+                    dir_overrides=dir_ov, watts_overrides=w_ov, baffles=baffles or None)
+    c, X, Y, Z, F, r, hx_meta, used_rpm, used_dir = (x[k] for k in ("c", "X", "Y", "Z", "F", "r", "hx_meta", "rpm", "dirs"))
+    print(x["stdout"])
+    print(f"Done in {time.time() - t0:.1f}s | noise={o['noise_db']:.1f}dB ({o['sum_rpm']} rpm)")
+    print(f"  Balance (internal check, not accuracy): heat {o['heat_err']*100:.1f}% | volume {100*(o['mass_err'] or 0):.1f}% | through panels {o['wall_loss']:.0f} W")
     print(f"  CPU/Rad HX: +{o['Thx_rad']:.2f}C (inlet +{o['Tin_rad']:.2f}C) | GPU HX: +{o['Thx_gpu']:.2f}C (inlet +{o['Tin_gpu']:.2f}C)")
-    print(f"  VRM: +{o['Tvrm']:.1f}C | RAM: +{o['Tmem']:.1f}C | PCH: +{o['Tpch']:.1f}C | CaseAvg: +{o['Tcase_avg']:.1f}C")
+    print(f"  Air near VRM: +{o['Tvrm']:.1f}C | RAM: +{o['Tmem']:.1f}C | PCH: +{o['Tpch']:.1f}C | CaseAvg: +{o['Tcase_avg']:.1f}C")
+    parts = {k: v for k, v in o.items() if k.startswith("Tj_")}
+    if parts:
+        print("  Chip (uses hx.r_junction from the profile): " + " | ".join(f"{k[3:]}: +{v:.1f}C" for k, v in parts.items()))
 
     res_dir = ROOT / "results"
     res_dir.mkdir(parents=True, exist_ok=True)

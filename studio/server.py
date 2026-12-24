@@ -116,12 +116,6 @@ def reload_profiles():
 
 reload_profiles()
 
-LANDMARKS_META = {}
-lm_fn = SHOWCASE_DIR / "landmarks_meta.json"
-if lm_fn.exists():
-    for item in json.loads(lm_fn.read_text(encoding="utf-8")).get("landmarks_2p5mm", []):
-        LANDMARKS_META[item["air_file"]] = item
-
 
 def read_air_head(path):
     with gzip.open(path, "rb") as f:
@@ -144,18 +138,7 @@ def list_all_results():
             except Exception:
                 continue
             meta = h.get("studio_meta")
-            lm = LANDMARKS_META.get(fn.name)
-            if not meta and lm:
-                m = lm["metrics"]
-                is_c1 = fn.name in ("20261224_100003.air", "20261224_100004.air")
-                meta = {
-                    "category": default_cat, "profile_id": "frame4500x_rtx5090_aio360",
-                    "Thx_gpu": m["Thx_gpu"], "Tvrm": m["Tvrm"], "Tmem": m["Tmem"], "Tpch": m["Tpch"],
-                    "Tcase_avg": m["Tcase_avg"], "noise_db": m["noise_case_db"], "sum_rpm": int(m["sum_case_rpm"]),
-                    "fan_flows": lm["fan_flows"], "c1_modules": ["glass_skirt", "mb_lip", "rear_duct"] if is_c1 else [],
-                    "custom_plates": []
-                }
-            elif not meta:
+            if not meta:
                 meta = {"category": default_cat, "profile_id": h.get("profile_id", "frame4500x_rtx5090_aio360"),
                         "c1_modules": [], "custom_plates": []}
             items.append({"id": rel, "h": h, "meta": meta})
@@ -163,14 +146,15 @@ def list_all_results():
 
 
 def run_job_thread(req):
+    tag = f"studio_{time.strftime('%Y%m%d_%H%M%S')}"
     try:
         pid = req.get("profile_id", "frame4500x_rtx5090_aio360")
         prof = PROFILES[pid]
         name = re.sub(r"[\x00-\x1f]", " ", str(req.get("name", ""))).strip()[:64] or "カスタム計算"
-        dx, t_sec = {"fast": (5.0, 9.0), "fine": (4.0, 10.0), "ultra": (2.5, 7.0)}.get(req.get("grid", "fast"), (5.0, 9.0))
+        dx, t_sec = {"fast": (4.0, 6.0), "fine": (3.0, 8.0), "ultra": (2.5, 10.0)}.get(req.get("grid", "fast"), (4.0, 6.0))
         rpm_ov = {k: float(v) for k, v in req.get("rpm", {}).items()}
         dir_ov = {k: int(v) for k, v in req.get("dirs", {}).items()}
-        w_ov = {"gpu": float(req.get("gpu_w", 500)), "cpu": float(req.get("cpu_w", 131))}
+        w_ov = {hid: float(req[k]) for hid, k in (("gpu", "gpu_w"), ("cpu", "cpu_w")) if req.get(k) is not None}
         room = float(req.get("room", prof.get("ambient_c", 22.0)))
         mods = [m for m in req.get("c1_modules", []) if m in prof.get("baffle_modules", {})]
         customs = req.get("custom_plates", [])
@@ -187,7 +171,6 @@ def run_job_thread(req):
             JOB["step_text"] = f"計算格子を生成中 ({dx:g}mm)..."
             JOB["progress"] = 5.0
         RUNS_DIR.mkdir(parents=True, exist_ok=True)
-        tag = f"studio_{time.strftime('%Y%m%d_%H%M%S')}"
         c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir = build_from_profile(
             prof, dx=dx, rpm_overrides=rpm_ov, dir_overrides=dir_ov, watts_overrides=w_ov, baffles=prims or None
         )
@@ -235,20 +218,19 @@ def run_job_thread(req):
             "Tmem": round(o["Tmem"], 2), "Tpch": round(o["Tpch"], 2),
             "Tcase_avg": round(o["Tcase_avg"], 2), "noise_db": o["noise_db"], "sum_rpm": o["sum_rpm"],
             "fan_flows": {f: round(o["Q_" + f], 1) for f in F},
-            "c1_modules": mods, "custom_plates": customs
+            "c1_modules": mods, "custom_plates": customs, "warnings": I["warnings"],
         }
         export_air_profile(RESULTS_DIR / air_name, name, prof, r, c, X, Y, Z, o, used_rpm, used_dir,
                            {k: v["watts"] for k, v in hx_meta.items()}, room=room, studio_meta=meta)
-        for tf in (bin_fn, out_fn, log_fn):
-            try:
-                if tf.exists(): tf.unlink()
-            except OSError:
-                pass
         with LOCK:
             JOB.update(state="done", progress=100.0, step_text="完了", saved=air_name, t1=time.time())
     except Exception as e:
         with LOCK:
             JOB.update(state="fail", error=str(e), t1=time.time())
+    finally:
+        for tf in RUNS_DIR.glob(tag + ".*"):
+            try: tf.unlink()
+            except OSError: pass
 
 
 def export_stl_for_profile(pid, mods, customs):
@@ -302,6 +284,7 @@ def make_handler(port):
                         "ambient_c": pr.get("ambient_c", 22.0), "interior": pr["interior"],
                         "fans": pr["fans"], "labels": pr.get("labels", []),
                         "baffle_meshes": BAFFLE_MESH_CACHE[pid],
+                        "watts": {z["hx"]["id"]: z["hx"]["watts"] for z in pr.get("porous_zones", []) if "hx" in z},
                     } for pid, pr in PROFILES.items()
                 })
             m = re.fullmatch(r"/api/mesh/([A-Za-z0-9_-]+)", p)
@@ -317,7 +300,7 @@ def make_handler(port):
             if p.startswith("/api/result/"):
                 rel = p[len("/api/result/"):]
                 target = (RESULTS_DIR / rel).resolve()
-                if str(target).startswith(str(RESULTS_DIR.resolve())) and target.is_file():
+                if target.is_relative_to(RESULTS_DIR.resolve()) and target.suffix == ".air" and target.is_file():
                     return self.send_data(target.read_bytes(), "application/octet-stream")
             self.send_data({"error": "not found"}, code=404)
 

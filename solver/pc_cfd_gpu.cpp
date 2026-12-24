@@ -1,6 +1,5 @@
 // Zero-Sync Ultra-Fast RTX 5090 OpenCL Thermal-Fluid LBM Solver
-#define CL_TARGET_OPENCL_VERSION 120
-#include <CL/cl.h>
+#include "cl_min.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +28,9 @@ struct FanDynCL {
     cl_int sgn, pad2;
 };
 
+// hx[] codes: 0 = none, 1..8 = heat exchanger, 9..11 = cell with 1..3 faces on a case wall
+static const int HX_MAX = 8, WALL0 = 9;
+
 static void cl_chk(cl_int err, const char* msg) {
     if (err != CL_SUCCESS) {
         fprintf(stderr, "OpenCL error %d at %s\n", (int)err, msg);
@@ -41,6 +43,7 @@ static void rd(void* p, size_t s, FILE* h) {
 static size_t rnd_up(size_t n, size_t m) { return ((n + m - 1) / m) * m; }
 
 int main(int ac, char** av) {
+    cl_load();
     if (ac < 5) {
         fprintf(stderr, "Usage: pc_cfd_gpu case.bin out.bin steps avgstart [ini.bin|-]\n");
         return 1;
@@ -61,6 +64,9 @@ int main(int ac, char** av) {
     double dx = hr[0], us = hr[1], nu = hr[2], Cs = hr[3], gb = hr[4], rho0 = hr[5];
     double uin[3] = {hr[6], hr[7], hr[8]};
     int heat_on = (hr[9] > 0.0 && gb >= 0.0) ? 1 : 0;
+    int fmt = hd[13];              // 0 = original case file, 1 = adds velocity-dependent UA and wall loss
+    double wall_U = hr[10];        // W/(m2 K), case panel to room
+    if (nf > 32 || nh > HX_MAX) { fprintf(stderr, "too many fans or heat exchangers\n"); return 1; }
 
     double dt = dx / us;
     cl_long N = (cl_long)nx * ny * nz;
@@ -72,17 +78,21 @@ int main(int ac, char** av) {
     std::vector<FanCPU> F(32);
     std::vector<uint8_t> fl(N), zn(N), hx(N, 0);
     std::vector<float> qs(N);
-    double hxW_d[8] = {0}, hxV_d[8] = {0};
+    double hxW_d[8] = {0}, hxV_d[8] = {0}, hxU_d[8] = {0}, hxM_d[8] = {0};
 
     rd(Z.data(), sizeof(ZoneCPU) * 256, h);
     rd(F.data(), sizeof(FanCPU) * 32, h);
     rd(fl.data(), N, h);
     rd(zn.data(), N, h);
     rd(qs.data(), N * sizeof(float), h);
-    if (nh > 0) {
+    if (nh > 0 || fmt >= 1) {
         rd(hx.data(), N, h);
         rd(hxW_d, sizeof(hxW_d), h);
         rd(hxV_d, sizeof(hxV_d), h);
+    }
+    if (fmt >= 1) {
+        rd(hxU_d, sizeof(hxU_d), h);
+        rd(hxM_d, sizeof(hxM_d), h);
     }
     fclose(h);
 
@@ -91,7 +101,7 @@ int main(int ac, char** av) {
     std::vector<std::vector<cl_long>> hx_lists(std::max(1, (int)nh));
     for (cl_long c = 0; c < N; c++) {
         if (!fl[c] && zn[c] && Z[zn[c]].fan >= 0) fan_lists[Z[zn[c]].fan].push_back(c);
-        if (hx[c] > 0) hx_lists[hx[c] - 1].push_back(c);
+        if (hx[c] > 0 && hx[c] <= nh) hx_lists[hx[c] - 1].push_back(c);
     }
     std::vector<cl_int> fan_offsets(33, 0);
     std::vector<cl_long> fan_cells;
@@ -154,17 +164,20 @@ int main(int ac, char** av) {
         double p = (qv < 0.0) ? F[k].Pmax * (1.0 - F[k].a * qv)
                               : F[k].Pmax * (1.0 - F[k].a * qv - (1.0 - F[k].a) * qv * qv);
         double v = fq_d[k] / F[k].A;
-        p += F[k].kex * 0.5 * rho0 * v * v;
+        double p_aero = fmax(p, 0.0) + 0.5 * rho0 * v * v;
+        p += F[k].kex * 0.5 * rho0 * v * fabs(v);
         double acc = p / rho0 / F[k].L;
         h_fp[k] = (float)p;
         h_FD[k] = {(float)F[k].c[0], (float)F[k].c[1], (float)F[k].c[2], 0.f,
                    (float)F[k].n[0], (float)F[k].n[1], (float)F[k].n[2], 0.f,
                    (float)(acc * dt / us),
-                   (float)(F[k].eta > 0.0 ? acc * v / (F[k].eta * F[k].om) * dt / us / dx : 0.0),
+                   (float)(F[k].eta > 0.0 ? p_aero / rho0 / F[k].L * fmax(v, 0.0) / (F[k].eta * F[k].om) * dt / us / dx : 0.0),
                    F[k].sgn, 0};
     }
     float hxW_f[8] = {0}, hxV_f[8] = {0}, h_hxT[8] = {0}, h_hxa[8] = {0};
-    float h_hq[16] = {0}, h_hf[16] = {0};
+    float h_hq[16] = {0}, h_hf[16] = {0}, h_hw[32] = {0}, h_hua[8] = {0};
+    for (int i = 0; i < nh; i++) { h_hw[2 * (i + 1)] = (float)(hxU_d[i] / us); h_hw[2 * (i + 1) + 1] = (float)hxM_d[i]; }
+    for (int k = 1; k <= 3; k++) h_hq[WALL0 + k - 1] = (float)(k * wall_U / dx / (rho0 * 1006.0) * dt * msub);
     for (int i = 0; i < nh; i++) { hxW_f[i] = (float)hxW_d[i]; hxV_f[i] = (float)hxV_d[i]; }
 
     // OpenCL setup (prefer NVIDIA)
@@ -197,6 +210,7 @@ int main(int ac, char** av) {
     std::string kpath = (pos == std::string::npos ? "" : exe_path.substr(0, pos + 1)) + "lbm_kernel.cl";
     std::ifstream kf(kpath);
     std::string ksrc((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
+    if (ksrc.empty()) { fprintf(stderr, "cannot read %s\n", kpath.c_str()); return 1; }
     const char* kptr = ksrc.c_str(); size_t klen = ksrc.size();
     cl_program prog = clCreateProgramWithSource(ctx, 1, &kptr, &klen, &err); cl_chk(err, "prog");
     err = clBuildProgram(prog, 1, &dev, "-cl-fast-relaxed-math -cl-mad-enable", nullptr, nullptr);
@@ -251,6 +265,8 @@ int main(int ac, char** av) {
     cl_mem d_hxa   = mkbuf(sizeof(float) * 8, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_hxa);
     cl_mem d_hq    = mkbuf(sizeof(float) * 16, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_hq);
     cl_mem d_hf    = mkbuf(sizeof(float) * 16, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_hf);
+    cl_mem d_hw    = mkbuf(sizeof(float) * 32, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, h_hw);
+    cl_mem d_hua   = mkbuf(sizeof(float) * 8, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_hua);
     cl_mem d_bcxyz = mkbuf(sizeof(cl_int) * bc_xyz.size(), CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, bc_xyz.data());
     float z4[4] = {0};
     cl_mem d_diag  = mkbuf(sizeof(float) * 4, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, z4);
@@ -313,6 +329,9 @@ int main(int ac, char** av) {
     clSetKernelArg(k_hx, 8, sizeof(cl_mem), &d_hxW); clSetKernelArg(k_hx, 9, sizeof(cl_mem), &d_hxV);
     clSetKernelArg(k_hx, 11, sizeof(cl_mem), &d_hxT); clSetKernelArg(k_hx, 12, sizeof(cl_mem), &d_hxa);
     clSetKernelArg(k_hx, 13, sizeof(cl_mem), &d_hq); clSetKernelArg(k_hx, 14, sizeof(cl_mem), &d_hf);
+    clSetKernelArg(k_hx, 15, sizeof(cl_mem), &d_hw); clSetKernelArg(k_hx, 16, sizeof(cl_mem), &d_ux);
+    clSetKernelArg(k_hx, 17, sizeof(cl_mem), &d_uy); clSetKernelArg(k_hx, 18, sizeof(cl_mem), &d_uz);
+    clSetKernelArg(k_hx, 19, sizeof(cl_mem), &d_hua);
 
     clSetKernelArg(k_tmp, 0, 4, &nx); clSetKernelArg(k_tmp, 1, 4, &ny); clSetKernelArg(k_tmp, 2, 4, &nz);
     clSetKernelArg(k_tmp, 3, 4, &ml); clSetKernelArg(k_tmp, 4, 4, &dtf); clSetKernelArg(k_tmp, 5, 4, &al0);
@@ -321,7 +340,7 @@ int main(int ac, char** av) {
     clSetKernelArg(k_tmp, 10, sizeof(cl_mem), &d_ux); clSetKernelArg(k_tmp, 11, sizeof(cl_mem), &d_uy);
     clSetKernelArg(k_tmp, 12, sizeof(cl_mem), &d_uz); clSetKernelArg(k_tmp, 13, sizeof(cl_mem), &d_nt);
     clSetKernelArg(k_tmp, 16, sizeof(cl_mem), &d_hq); clSetKernelArg(k_tmp, 17, sizeof(cl_mem), &d_hf);
-    clSetKernelArg(k_tmp, 18, sizeof(cl_mem), &d_A[4]);
+    clSetKernelArg(k_tmp, 18, sizeof(cl_mem), &d_A[4]); clSetKernelArg(k_tmp, 19, sizeof(cl_mem), &d_hw);
 
     clSetKernelArg(k_tbc, 0, 4, &n_bc); clSetKernelArg(k_tbc, 1, 4, &nx); clSetKernelArg(k_tbc, 2, 4, &ny);
     clSetKernelArg(k_tbc, 3, 4, &nz);
@@ -398,7 +417,10 @@ int main(int ac, char** av) {
             for (int i = 0; i < nh; i++) fprintf(lt, " H%.2f", h_hxT[i]);
             fprintf(lt, "\n");
             fflush(lt);
-            if (!(h_fq[0] == h_fq[0])) { fprintf(stderr, "diverged at step %ld\n", t); return 2; }
+            float chk = 0.0f;
+            for (int k = 0; k < nf; k++) chk += h_fq[k];
+            for (int i = 0; i < nh; i++) chk += h_hxT[i];
+            if (!std::isfinite(chk)) { fprintf(stderr, "diverged at step %ld\n", t); return 2; }
         }
     }
     clFinish(q);
@@ -410,6 +432,7 @@ int main(int ac, char** av) {
     clEnqueueReadBuffer(q, d_qacc, CL_TRUE, 0, sizeof(float) * 32, h_qacc, 0, nullptr, nullptr);
     clEnqueueReadBuffer(q, d_hxT, CL_TRUE, 0, sizeof(float) * 8, h_hxT, 0, nullptr, nullptr);
     clEnqueueReadBuffer(q, d_hxa, CL_TRUE, 0, sizeof(float) * 8, h_hxa, 0, nullptr, nullptr);
+    clEnqueueReadBuffer(q, d_hua, CL_TRUE, 0, sizeof(float) * 8, h_hua, 0, nullptr, nullptr);
 
     double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     double S3 = us * dx * dx * rho0 * 1006.0;
@@ -424,7 +447,7 @@ int main(int ac, char** av) {
                k, h_fq[k] * 3600.0, qn ? h_qacc[k] / qn * 3600.0 : 0.0, h_fp[k]);
     }
     for (int i = 0; i < nh; i++) {
-        printf("hx %d T %.3f avg %.3f\n", i, h_hxT[i], hxn ? h_hxa[i] / hxn : 0.0);
+        printf("hx %d T %.3f avg %.3f UA %.2f W/K\n", i, h_hxT[i], hxn ? h_hxa[i] / hxn : 0.0, hxn ? h_hua[i] / hxn : 0.0);
     }
 
     FILE* lg = fopen(out_fn, "wb");
@@ -446,6 +469,11 @@ int main(int ac, char** av) {
         }
         fwrite(buf.data(), 4, N, lg);
     }
+    // Trailer (ignored by older readers): "OAF2", inflow, outflow [m3/s], HX temperature[8], effective UA[8]
+    double tr[18] = {0};
+    if (hn > 0) { tr[0] = diag_h[2] / hn * us * dx * dx; tr[1] = diag_h[1] / hn * us * dx * dx; }
+    for (int i = 0; i < nh; i++) if (hxn) { tr[2 + i] = h_hxa[i] / hxn; tr[10 + i] = h_hua[i] / hxn; }
+    fwrite("OAF2", 4, 1, lg); fwrite(tr, sizeof(tr), 1, lg);
     fclose(lg);
     fclose(lt);
     return 0;

@@ -172,7 +172,7 @@ const api = async (p, b) => {
   const r = await fetch(p, b === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(b)});
   const j = await r.json(); if (!r.ok) throw Error(j.error || 'Error'); return j;
 };
-const toast = m => { const t=$('toast'); t.textContent=m; t.classList.add('show'); clearTimeout(toast._t); toast._t=setTimeout(()=>t.classList.remove('show'),2500); };
+const toast = (m, ms=2500) => { const t=$('toast'); t.textContent=m; t.classList.add('show'); clearTimeout(toast._t); toast._t=setTimeout(()=>t.classList.remove('show'),ms); };
 const fillS = i => i.style.setProperty('--p', ((i.value - i.min)/Math.max(1e-6, i.max - i.min)*100) + '%');
 const mkSlider = (lbl, mn, mx, st, v, fmt, on) => {
   const o = el('output', {textContent: fmt(v)}), i = el('input', {type:'range', min:mn, max:mx, step:st, value:v});
@@ -429,7 +429,7 @@ async function switchProfile(pid, keepFlow = false) {
   const mesh = await api('/api/mesh/' + pid);
   GL.setProfileMesh(mesh, prof);
   // Init SIM form defaults from profile
-  SIM = {name:'', grid:'fast', gpu_w:500, cpu_w:131, room:prof.ambient_c||22, rpm:{}, dirs:{}, c1:Object.keys(prof.baffle_meshes||{}), custom:[]};
+  SIM = {name:'', grid:'fast', gpu_w:prof.watts?.gpu, cpu_w:prof.watts?.cpu, room:prof.ambient_c||22, rpm:{}, dirs:{}, c1:Object.keys(prof.baffle_meshes||{}), custom:[]};
   for (const f of prof.fans) { SIM.rpm[f.group] = f.rpm; SIM.dirs[f.group] = f.dir; }
   if (!keepFlow) {
     const matching = ITEMS.filter(x => (x.meta?.profile_id || 'frame4500x_rtx5090_aio360') === pid);
@@ -442,12 +442,13 @@ async function switchProfile(pid, keepFlow = false) {
 function renderHUD() {
   if (!CUR) { $('hud-title').textContent = PROFILES[CUR_PID]?.name || '—'; $('hud-sub').textContent = PROFILES[CUR_PID]?.description || ''; $('pills').innerHTML = ''; return; }
   const h = CUR.h, m = CUR.meta || {}, ref = ITEMS.find(x => x.id === PIN_ID);
-  const diff = ref && ref.id !== CUR.id;
+  const pidOf = it => it.meta?.profile_id || 'frame4500x_rtx5090_aio360';
+  const diff = ref && ref.id !== CUR.id && pidOf(ref) === pidOf(CUR);
   $('hud-title').textContent = h.name;
   $('hud-sub').textContent = `${h.grid}  •  室温 ${h.room ?? 22}℃` + (diff ? `  •  比較基準: ${ref.h.name}` : '');
   const get = (it, k) => k==='water'?it.h.water:k==='rad'?it.h.rad:k==='gpu'?it.h.gpu:(it.meta?.[k]??null);
   const pills = [];
-  for (const [lbl, k, u, isT] of [['CPU水温','water','℃',1],['ラジ吸気','rad','℃',1],['GPU吸気','gpu','℃',1],['GPUフィン','Thx_gpu','℃',1],['VRM','Tvrm','℃',1],['騒音','noise_db','dB',0]]) {
+  for (const [lbl, k, u, isT] of [['CPU水温・冷却器','water','℃',1],['ラジ吸気','rad','℃',1],['GPU吸気','gpu','℃',1],['GPUフィン','Thx_gpu','℃',1],['VRM周辺の空気','Tvrm','℃',1],['騒音','noise_db','dB',0]]) {
     const v = get(CUR, k); if (v == null) continue;
     const rv = diff ? get(ref, k) : null;
     const df = rv != null ? v - rv : null;
@@ -466,7 +467,7 @@ function renderList() {
     const pin = el('button', {class:'pin'+(it.id===PIN_ID?' pinned':''), textContent:it.id===PIN_ID?'基準':'比較', onclick:e=>{ e.stopPropagation(); PIN_ID=it.id; renderList(); renderHUD(); }});
     frag.append(el('div', {class:'item'+(CUR&&CUR.id===it.id?' sel':''), onclick:()=>selectItem(it)},
       el('div', {class:'item-top'}, el('span', {class:'item-nm', textContent:it.h.name}), pin),
-      el('div', {class:'sub'}, el('span', {textContent:`水温 +${it.h.water.toFixed(1)}℃`}), el('span', {textContent:`GPU +${it.h.gpu.toFixed(1)}℃`}))));
+      el('div', {class:'sub'}, el('span', {textContent:`CPU冷却 +${it.h.water.toFixed(1)}℃`}), el('span', {textContent:`GPU吸気 +${it.h.gpu.toFixed(1)}℃`}))));
   }
   $('list').replaceChildren(frag);
 }
@@ -521,7 +522,11 @@ function renderInspector() {
       }})
     ));
     const nmInp = el('input', {class:'txt', placeholder:'計算タイトル (任意)', value:SIM.name, oninput:e=>SIM.name=e.target.value});
-    const gSeg = mkSeg([['fast','高速 5mm (~25秒)'],['fine','精密 4mm (~60秒)'],['ultra','2.5mm (~5分)']], SIM.grid, g=>SIM.grid=g);
+    const gSeg = mkSeg([['fast','標準 4mm (約35秒)'],['fine','精密 3mm (約2分)'],['ultra','2.5mm (約6分)']], SIM.grid, g=>SIM.grid=g);
+    const heat = el('div', {class:'sec-card'}, el('h3', {textContent:'発熱量・室温'}));
+    if (SIM.gpu_w != null) heat.append(mkSlider('GPU', 0, 700, 5, SIM.gpu_w, v=>v+' W', v=>{ SIM.gpu_w=v; }));
+    if (SIM.cpu_w != null) heat.append(mkSlider('CPU', 0, 350, 5, SIM.cpu_w, v=>v+' W', v=>{ SIM.cpu_w=v; }));
+    heat.append(mkSlider('室温', 5, 40, .5, SIM.room, v=>v+' ℃', v=>{ SIM.room=v; }));
     const runCard = el('div', {class:'sec-card'});
     if (JOB.state === 'run') {
       runCard.append(el('b', {textContent:JOB.step_text}), el('div', {class:'pg-track'}, el('div', {class:'pg-fill', style:`width:${JOB.progress}%`})),
@@ -540,7 +545,7 @@ function renderInspector() {
       el('button', {class:'btn-sec', textContent:'⬇ 現在の整流板をSTL書き出し', onclick:async()=>{
         try{ const r=await api('/api/export_stl',{profile_id:CUR_PID,c1_modules:SIM.c1,custom_plates:SIM.custom}); toast('STL保存: '+r.path); }catch(e){ toast(e.message); }
       }})),
-      runCard
+      heat, runCard
     );
   }
 }
@@ -552,8 +557,10 @@ async function pollJob() {
     if (lastJ === 'run' && JOB.state === 'done' && JOB.saved) {
       toast('計算完了！'); ITEMS = await api('/api/list');
       const it = ITEMS.find(x => x.id === JOB.saved); if (it) await selectItem(it);
-      curTab = 'view'; [...$('insp-tabs').children].forEach(b=>b.classList.toggle('on',b.dataset.tab==='view'));
+      curTab = 'view'; [...$('insp-tabs').children].forEach(b=>b.classList.toggle('on',b.dataset.tab==='view')); renderInspector();
     }
+    if (lastJ === 'run' && JOB.state === 'done' && CUR?.meta?.warnings?.length) toast('⚠ プロファイル要確認: ' + CUR.meta.warnings.join(' / '), 9000);
+    if (lastJ === 'run' && JOB.state === 'fail') toast('計算に失敗しました: ' + JOB.error, 9000);
     if (curTab === 'sim' && (JOB.state === 'run' || lastJ === 'run')) renderInspector();
     lastJ = JOB.state;
   } catch (e) {}

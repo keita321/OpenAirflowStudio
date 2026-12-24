@@ -12,7 +12,7 @@ import base64, copy, gzip, json, math, os, struct, subprocess, time
 from pathlib import Path
 import numpy as np
 from scipy.interpolate import CubicSpline
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import binary_opening, distance_transform_edt, label
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 SOLVER_DIR = ROOT_DIR / "solver"
@@ -22,12 +22,23 @@ KEX_FILE = SOLVER_DIR / "kex_defaults.json"
 RHO_DEFAULT = 1.19
 CP_AIR = 1006.0
 MAXZ = 256
+WALL_CODE0 = 9      # hx[] codes 9..11: air cell touching 1..3 case panels
+WALL_U = 4.0        # W/(m2 K): inside film + 4 mm glass / 1 mm steel + outside film and radiation
+HX_EXP = 0.5        # air-side UA ~ (core speed)^m; developing laminar flow in plate/louvred fins
 
 
 def load_kex():
     if KEX_FILE.exists():
         return json.loads(KEX_FILE.read_text(encoding="utf-8"))
     return {}
+
+
+def kex_for(table, kind, dx):
+    """Bench-calibrated rotor loss factor, interpolated between the calibrated grid sizes."""
+    pts = sorted((float(k.split("@")[1]), float(v)) for k, v in table.items() if k.startswith(kind + "@"))
+    if not pts:
+        return 3.95
+    return float(np.interp(dx, [a for a, _ in pts], [b for _, b in pts]))
 
 
 def Kperf(sig):
@@ -60,6 +71,8 @@ class Case:
         self.hx = np.zeros(self.sh, np.uint8)
         self.hW = []
         self.hV = []
+        self.hU = []
+        self.hM = []
 
     def zone(self, K=(0, 0, 0), L=None, D=(0, 0, 0), fan=-1):
         L = L or self.dx
@@ -81,14 +94,20 @@ class Case:
         self.zn[mask] = self.zone(fan=k)
         return k
 
-    def exch(self, mask, W, hv):
+    def exch(self, mask, W, hv, u_ref=0.0, m=HX_EXP):
+        """u_ref > 0: local conductance scales with (|u|/u_ref)^m; u_ref = 0: constant."""
+        assert len(self.hW) < 8, "at most 8 heat exchangers"
         self.hW.append(float(W))
         self.hV.append(float(hv))
+        self.hU.append(float(u_ref))
+        self.hM.append(float(m))
         self.hx[mask & (self.fl == 0)] = len(self.hW)
 
     def write(self, fn):
         self.hd[3] = len(self.fans)
         self.hd[12] = len(self.hW)
+        self.hd[13] = 1
+        assert len(self.fans) <= 32, "at most 32 fans"
         with open(fn, "wb") as f:
             f.write(struct.pack("16i", *self.hd))
             f.write(struct.pack("16d", *self.hr))
@@ -101,10 +120,9 @@ class Case:
             f.write(self.fl.tobytes())
             f.write(self.zn.tobytes())
             f.write(self.q.tobytes())
-            if self.hW:
-                f.write(self.hx.tobytes())
-                f.write(struct.pack("8d", *(self.hW + [0.0] * (8 - len(self.hW)))))
-                f.write(struct.pack("8d", *(self.hV + [0.0] * (8 - len(self.hV)))))
+            f.write(self.hx.tobytes())
+            for a in (self.hW, self.hV, self.hU, self.hM):
+                f.write(struct.pack("8d", *(a + [0.0] * (8 - len(a)))))
 
 
 def read_out(fn, rho=RHO_DEFAULT):
@@ -113,8 +131,10 @@ def read_out(fn, rho=RHO_DEFAULT):
         nav, us, dx, ho = struct.unpack("4d", b.read(32))
         qa = np.frombuffer(b.read(256), dtype=np.float64).copy()
         a = [np.frombuffer(b.read(4 * nx * ny * nz), np.float32).reshape(nz, ny, nx).copy() for _ in range(6)]
+        tr = np.frombuffer(b.read(144), np.float64) if b.read(4) == b"OAF2" else np.zeros(18)
     return dict(u=[a[0] * us, a[1] * us, a[2] * us], p=a[3] * us * us / 3.0 * rho,
-                T=a[4], s2=a[5] * us * us, Q=qa * 3600.0, ho=ho, dx=dx, nav=nav)
+                T=a[4], s2=a[5] * us * us, Q=qa * 3600.0, ho=ho, dx=dx, nav=nav,
+                vin=float(tr[0]), vout=float(tr[1]), hxT=tr[2:10].copy(), hxUA=tr[10:18].copy())
 
 
 def load_profile(path):
@@ -174,32 +194,43 @@ def apply_baffles(c, x, y, z, dx, baffles, interior):
                 L2 = du * du + dv * dv + 1e-12
                 t = np.clip(((u - u0) * du + (v - v0) * dv) / L2, 0.0, 1.0)
                 m |= in_w & (np.hypot(u - (u0 + t * du), v - (v0 + t * dv)) <= th / 2.0)
-        m &= inside & (c.hx == 0)
+        m &= inside & (c.hx == 0) & ~c.shell
         c.fl[m] = 1
         c.zn[m] = 0
         baffle_mask |= m
     return baffle_mask
 
 
+def auto_us(profile, rpm_overrides=None):
+    """Lattice speed: local peaks reach about twice a fan's free-delivery velocity and must stay well below
+    the lattice sound speed, so strong fans get a proportionally shorter time step."""
+    ov, v = rpm_overrides or {}, 0.0
+    for f in profile["fans"]:
+        r = float(ov.get(f["group"], ov.get(f["id"], f["rpm"])))
+        v = max(v, float(f["qmax"]) / 3600.0 * r / float(f["rpm0"]) / (math.pi / 4e6 * (f["bore"] ** 2 - f["hub"] ** 2)))
+    return max(40.0, 13.0 * v)
+
+
 def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
-                       watts_overrides=None, baffles=None, us=40.0):
+                       watts_overrides=None, baffles=None, us=None):
     """Build complete CFD Case directly from any JSON profile!"""
     KEX = load_kex()
     rho = float(profile.get("rho", RHO_DEFAULT))
     I_box = profile["interior"]
     ix0, ix1 = I_box["x"]; iy0, iy1 = I_box["y"]; iz0, iz1 = I_box["z"]
-    pad = max(60.0, 10 * dx)
+    pad = max(float(profile.get("room_margin", 60.0)), 10 * dx)     # air around the case [mm]
     desk_gap = float(profile.get("desk_gap", 23.0))
     box = ((ix0 - pad, ix1 + pad), (iy0 - pad, iy1 + pad), (0.0, iz1 + pad + 35.0))
     o = [b[0] for b in box]
     n = [int(round((b[1] - b[0]) / dx)) + 2 for b in box]
     X, Y, Z = [centers(n[i], dx, o[i]) for i in range(3)]
-    c = Case(*n, dx * 1e-3, us=us, Cs=0.17, gb=0.0334, rho=rho, heat=1, sponge=5)
+    c = Case(*n, dx * 1e-3, us=us or auto_us(profile, rpm_overrides), Cs=0.17, gb=0.0334, rho=rho, heat=1, sponge=5)
     x, y, z = np.meshgrid(Z, Y, X, indexing="ij")[::-1]
     d = dx * 1e-3
 
     def B(b):
-        return (x > b[0]) & (x < b[1]) & (y > b[2]) & (y < b[3]) & (z > b[4]) & (z < b[5])
+        # half-open, so boxes that touch in the profile also touch on the grid (no one-cell slits)
+        return (x >= b[0]) & (x < b[1]) & (y >= b[2]) & (y < b[3]) & (z >= b[4]) & (z < b[5])
 
     def sheet(ax, at, m):
         A = (X, Y, Z)[ax]
@@ -217,22 +248,55 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         c.fl[m] = 0
         c.zn[m] = c.zone(K=kv, L=L, D=dv)
 
-    # 1. Outer Case Shell (with optional curved glass front-left corner)
-    wall_m = (x >= ix0 - 2) & (x <= ix1 + 2) & (y >= iy0 - 2) & (y <= iy1 + 2) & (z >= iz0 - 2) & (z <= iz1 + 2)
-    c.fl[sheet(0, ix0, wall_m)] = 1
-    c.fl[sheet(0, ix1, wall_m)] = 1
-    c.fl[sheet(1, iy0, wall_m)] = 1
-    c.fl[sheet(1, iy1, wall_m)] = 1
-    c.fl[sheet(2, iz0, wall_m)] = 1
-    c.fl[sheet(2, iz1, wall_m)] = 1
+    def solid(b):
+        """Cells of a solid box. A plate thinner than one cell still gets one full layer
+        (otherwise walls, brackets and shroud panels silently vanish on coarse grids)."""
+        idx = []
+        for A, lo, hi in ((X, b[0], b[1]), (Y, b[2], b[3]), (Z, b[4], b[5])):
+            k = np.where((A >= lo) & (A < hi))[0]
+            idx.append(k if len(k) else np.array([int(np.argmin(np.abs(A - 0.5 * (lo + hi))))]))
+        return np.ix_(idx[2], idx[1], idx[0])
+
+    def walls_around(b, solids):
+        """Outermost cell layer of every solid that reaches past box b: hollowing a part out must leave its thin walls."""
+        keep = np.zeros(c.sh, bool)
+        for s in solids:
+            sb, ix = s["box"], solid(s["box"])
+            for a in range(3):
+                k = ix[2 - a].ravel()
+                for beyond, layer in ((sb[2 * a] < b[2 * a], k[0]), (sb[2 * a + 1] > b[2 * a + 1], k[-1])):
+                    if beyond:
+                        t = [v.ravel() for v in ix]
+                        t[2 - a] = np.array([layer])
+                        keep[np.ix_(*t)] = True
+        return keep
+
+    # 1. Outer Case Shell (with optional curved glass front-left corner).
+    # Panels are placed by cell index, so all six exist and meet at every grid size.
+    near = lambda A, v: int(np.argmin(np.abs(A - v)))
+    kx, ky, kz = [(near(A, lo), near(A, hi)) for A, (lo, hi) in ((X, (ix0, ix1)), (Y, (iy0, iy1)), (Z, (iz0, iz1)))]
+    hull = (slice(kz[0], kz[1] + 1), slice(ky[0], ky[1] + 1), slice(kx[0], kx[1] + 1))
+    c.shell = np.zeros(c.sh, bool)
+    c.shell[hull] = True
+    c.shell[kz[0] + 1:kz[1], ky[0] + 1:ky[1], kx[0] + 1:kx[1]] = False
+    inner = np.zeros(c.sh, bool)
+    inner[kz[0] + 1:kz[1], ky[0] + 1:ky[1], kx[0] + 1:kx[1]] = True
 
     cr_r = float(profile.get("front_corner_radius", 0.0))
     if cr_r > 0:
         cx_c, cy_c = ix0 + cr_r, iy0 + cr_r
-        corner = (x < cx_c) & (y < cy_c) & (z >= iz0 - 2) & (z <= iz1 + 2)
+        corner = np.zeros(c.sh, bool)
+        corner[hull] = True
+        corner &= (x < cx_c) & (y < cy_c)
         rr = np.hypot(x - cx_c, y - cy_c)
-        c.fl[corner & (rr >= cr_r + 1.4 * dx)] = 0
-        c.fl[corner & (rr > cr_r - 0.3 * dx) & (rr < cr_r + 1.4 * dx)] = 1
+        out_c = corner & (rr >= cr_r + 1.4 * dx)
+        c.shell[out_c] = False
+        inner[out_c] = False
+        ring = corner & (rr > cr_r - 0.3 * dx) & (rr < cr_r + 1.4 * dx)
+        c.shell[ring] = True
+        inner[ring] = False
+    c.fl[c.shell] = 1
+    I = {"openings": [], "warnings": []}
 
     # Desk feet & desk surface
     c.fl[0] = 1
@@ -243,7 +307,6 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
 
     # 2. Shell Openings & Dust Filters (Idelchik porous model)
     kf, df = Klin(1.5, 1.2, rho)
-    I = {"openings": []}
     for op in profile.get("openings", []):
         ax = int(op["axis"])
         at = float(op["at"])
@@ -252,7 +315,9 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         coords = (x, y, z)
         m = sheet(ax, at, (coords[o2[0]] > b2[0]) & (coords[o2[0]] < b2[1]) &
                           (coords[o2[1]] > b2[2]) & (coords[o2[1]] < b2[3]))
+        m &= c.shell
         if not m.any():
+            I["warnings"].append(f"opening '{op['name']}' is not on a case panel (check axis/at)")
             continue
         sig = float(op.get("open", 0.55))
         has_df = bool(op.get("dust_filter", False))
@@ -263,12 +328,14 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         I["openings"].append((op["name"], ax, 1 if at < 0.5 * (I_box["xyz"[ax]][0] + I_box["xyz"[ax]][1]) else -1, m))
 
     # 3. Internal Solids, Voids, Late Solids, Hoses
+    shell0 = c.fl[c.shell].copy()
     for s in profile.get("solids", []):
-        c.fl[B(s["box"])] = 1
+        c.fl[solid(s["box"])] = 1
     for v in profile.get("voids", []):
-        c.fl[B(v["box"])] = 0
+        c.fl[B(v["box"]) & ~walls_around(v["box"], profile.get("solids", []))] = 0
     for s in profile.get("late_solids", []):
-        c.fl[B(s["box"])] = 1
+        c.fl[solid(s["box"])] = 1
+    c.fl[c.shell] = shell0      # parts next to a panel must neither plug its vents nor cut new holes
     for hose in profile.get("hoses", []):
         w = np.asarray(hose["pts"], float)
         rad = float(hose.get("radius", 6.3))
@@ -286,9 +353,9 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
     hx_meta = {}
     total_W = 0.0
     for pz in profile.get("porous_zones", []):
-        m = B(pz["box"])
+        m = B(pz["box"]) & ~c.shell
         if pz.get("clear_solid", True):
-            c.fl[m] = 0
+            c.fl[m & ~walls_around(pz["box"], profile.get("solids", []))] = 0
         m = m & (c.fl == 0)
         if not m.any():
             continue
@@ -297,24 +364,17 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
             hx_id = pz["hx"]["id"]
             W_val = float(w_ov.get(hx_id, pz["hx"]["watts"]))
             ua = float(pz["hx"]["ua"])
-            c.exch(m, W_val, ua / (m.sum() * d ** 3))
-            hx_meta[hx_id] = {"mask": m, "watts": W_val, "ua": ua}
+            c.exch(m, W_val, ua / (m.sum() * d ** 3), float(pz["hx"].get("u_ref", 0.0)), float(pz["hx"].get("m", HX_EXP)))
+            hx_meta[hx_id] = {"mask": m, "watts": W_val, "ua": ua, "index": len(c.hW) - 1,
+                              "r_junction": pz["hx"].get("r_junction")}
             total_W += W_val
         I[pz["name"]] = m
 
-    # 5. Volumetric Heat Sources (Motherboard / VRM / PSU)
-    for hs in profile.get("heat_sources", []):
-        m = B(hs["box"]) & (c.fl == 0)
-        if m.any():
-            W_val = float(w_ov.get(hs["id"], hs["watts"]))
-            c.q[m] = W_val / (m.sum() * d ** 3) / (rho * CP_AIR)
-            total_W += W_val
-
-    # 6. Custom 3D-Printable Baffles
+    # 5. Custom 3D-Printable Baffles
     if baffles:
         I["baffle"] = apply_baffles(c, x, y, z, dx, baffles, I_box)
 
-    # 7. Fans (all reversible centered in-housing!)
+    # 6. Fans (all reversible centered in-housing!)
     rpm_ov = rpm_overrides or {}
     dir_ov = dir_overrides or {}
     F = []
@@ -341,7 +401,7 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         clear_pad = float(f.get("clear_through", 0.0))
         if clear_pad > 0:
             lay_c = np.abs(dist[ax]) <= th / 2.0 + clear_pad
-            c.fl[lay_c & (rad <= bore / 2.0) & (rad > hub / 2.0)] = 0
+            c.fl[lay_c & (rad <= bore / 2.0) & (rad > hub / 2.0) & ~c.shell] = 0
         m = lay & (rad <= bore / 2.0) & (rad > hub / 2.0)
         c.fl[m] = 0
         I[f"fan_{fid}"] = m
@@ -352,13 +412,82 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         s = r_val / float(f["rpm0"])
         nvec = [0.0, 0.0, 0.0]; nvec[ax] = float(d_val)
         kex_kind = "side" if size >= 135 else ("gpu" if size <= 110 else "top")
-        kex_v = float(KEX.get(f"{kex_kind}@{dx:.1f}", KEX.get(f"{kex_kind}@4.0", 3.95)))
+        kex_v = kex_for(KEX, kex_kind, dx)
         cc = [float(np.interp(ctr[i], A, np.arange(len(A)))) for i, A in enumerate((X, Y, Z))]
-        sgn = int(f.get("sgn", -1)) * (1 if d_val == int(f["dir"]) else -1)
+        # sgn is the blade handedness relative to the flow axis. Turning a fan over is a rigid rotation,
+        # so the axis and the spin flip together and the handedness stays the same.
+        sgn = int(f.get("sgn", -1))
         c.fan(m, cc, nvec, float(f["qmax"]) * s, float(f["pmax"]) * s * s, kex=kex_v, rpm=r_val, sgn=sgn)
         F.append(fid)
 
+    # 7. Fill air pockets that no opening can reach: nothing can carry their heat away.
+    lab, _ = label(c.fl == 0)
+    outer = set(np.unique(np.concatenate([lab[-1].ravel(), lab[:, 0].ravel(), lab[:, -1].ravel(), lab[:, :, 0].ravel(), lab[:, :, -1].ravel()]))) - {0}
+    pocket = (lab > 0) & ~np.isin(lab, list(outer))
+    c.fl[pocket] = 1; c.zn[pocket] = 0; c.hx[pocket] = 0
+    I["pocket_cells"] = int(pocket.sum())
+    for i, (hid, hm) in enumerate(hx_meta.items()):     # keep total UA exact after late geometry changes
+        hm["mask"] = hm["mask"] & (c.fl == 0) & (c.hx == i + 1)
+        c.hV[i] = hm["ua"] / (max(1, hm["mask"].sum()) * d ** 3)
+
+    # 8. Declared vents must actually connect to the inside
+    for name, ax, sg, m in I["openings"]:
+        reach = np.zeros_like(m)
+        n_in = max(1, int(round(8.0 / dx)))
+        path = m.copy()
+        for k in range(1, n_in + 1):
+            path = np.roll(path, sg, axis=2 - ax) & (c.fl == 0)
+        reach = path.sum() / max(1, m.sum())
+        if reach < 0.05:
+            I["warnings"].append(f"opening '{name}' is blocked from inside by a solid part")
+
+    # 9. Heat sources. A part is close to isothermal, so its loss leaves where air moves past it: it is
+    # coupled like a small heat exchanger (laminar plate film, h ~ |u|^0.5) instead of a fixed W/m3,
+    # which would overheat stagnant crevices without limit. The rest of the board loss is spread out.
+    cpu_w0 = next((float(p["hx"]["watts"]) for p in profile.get("porous_zones", []) if p.get("hx", {}).get("id") == "cpu"), 0.0)
+    comp_W = 0.0
+    roomy = binary_opening(c.fl == 0, np.ones((2, 2, 2), bool))     # a one-cell slit has no usable through-flow
+    for cp in profile.get("components", []):
+        bx = cp["box"]
+        m = B([bx[0] - 6, bx[1] + 6, bx[2] - 6, bx[3] + 6, bx[4] - 6, bx[5] + 6]) & roomy & inner & (c.hx == 0)
+        W_val = float(cp["watts"])
+        comp_W += W_val
+        if cp.get("scale_with") == "cpu" and cpu_w0 > 0:
+            W_val *= float(w_ov.get("cpu", cpu_w0)) / cpu_w0
+        if not m.any():
+            I["warnings"].append(f"component '{cp['id']}' touches no air")
+            continue
+        c.exch(m, W_val, plate_h(1.0, float(cp["length_mm"]) * 1e-3) * float(cp["area_cm2"]) * 1e-4 / (m.sum() * d ** 3), 1.0)
+        total_W += W_val
+    for hs in profile.get("heat_sources", []):
+        m = B(hs["box"]) & roomy
+        if m.any():
+            W_val = float(w_ov.get(hs["id"], hs["watts"]))
+            if hs["id"] == "board":
+                W_val = max(0.0, W_val - comp_W)        # the components are part of the board's loss
+            c.q[m] += W_val / (m.sum() * d ** 3) / (rho * CP_AIR)
+            total_W += W_val
+
+    # 10. Heat lost through the case panels to the room
+    U = float(profile.get("wall_U", WALL_U))
+    panel = c.shell & (c.fl == 1)
+    faces = np.zeros(c.sh, np.uint8)
+    for a_ in range(3):
+        for st in (1, -1):
+            faces += np.roll(panel, st, axis=a_)
+    w = inner & (c.fl == 0) & (c.hx == 0) & (faces > 0)
+    c.hx[w] = WALL_CODE0 - 1 + np.minimum(faces[w], 3)
+    c.hr[10] = U
+    I["wall_U"] = U
+
+    for msg in I["warnings"]:
+        print(f"[profile warning] {msg}")
     return c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir
+
+
+def plate_h(v, L):
+    """Mean laminar film coefficient of a plate of length L [m] in air of speed v [m/s]."""
+    return 0.664 * math.sqrt(max(v, 1e-3) * L / 1.55e-5) * 0.71 ** (1 / 3) * 0.026 / L
 
 
 def analyze_profile(profile, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir):
@@ -368,7 +497,11 @@ def analyze_profile(profile, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, us
     for fid, q in zip(F, r["Q"]):
         o["Q_" + fid] = float(q)
     for hid, hm in hx_meta.items():
-        o["Thx_" + hid] = hm["watts"] / hm["ua"] + float(r["T"][hm["mask"]].mean())
+        i = hm["index"]
+        o["Thx_" + hid] = float(r["hxT"][i])
+        o["UA_" + hid] = float(r["hxUA"][i])
+        if hm.get("r_junction") is not None:
+            o["Tj_" + hid] = o["Thx_" + hid] + hm["watts"] * float(hm["r_junction"])
 
     # Evaluate all named temperature probe boxes from profile
     for pname, pbox in profile.get("probes", {}).items():
@@ -387,11 +520,37 @@ def analyze_profile(profile, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, us
     m_int = (x > I_box["x"][0] + 2) & (x < I_box["x"][1] - 2) & (y > I_box["y"][0] + 2) & (y < I_box["y"][1] - 2) & (z > I_box["z"][0] + 5) & (z < I_box["z"][1] - 5) & fl
     o["Tcase_avg"] = float(r["T"][m_int].mean()) if m_int.any() else 0.0
     o["heat_out"] = float(r["ho"])
-    o["heat_err"] = abs(o["heat_out"] / max(total_W, 1.0) - 1.0)
+    n_f = np.where(c.hx >= WALL_CODE0, c.hx - WALL_CODE0 + 1.0, 0.0)
+    o["wall_loss"] = float((n_f * r["T"]).sum() * I.get("wall_U", 0.0) * c.dx ** 2)
+    o["total_W"] = total_W
+    # Internal bookkeeping checks (energy and volume balance). They are NOT an error against measurements.
+    o["heat_err"] = abs((o["heat_out"] + o["wall_loss"]) / max(total_W, 1.0) - 1.0)
+    o["mass_err"] = abs(r["vout"] / r["vin"] - 1.0) if r.get("vin", 0.0) > 0 else None
     db, sr = calc_profile_noise(profile, used_rpm)
     o["noise_db"] = round(db, 2)
     o["sum_rpm"] = sr
     return o
+
+
+def simulate(profile, dx=4.0, seconds=10.0, tag="run", avg_from=0.65, us=None, keep=False, **build_kw):
+    """Build, solve and analyse one case. Returns (metrics, context) - context holds fields and grid."""
+    wd = ROOT_DIR / "runs"
+    wd.mkdir(parents=True, exist_ok=True)
+    c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir = build_from_profile(profile, dx=dx, us=us, **build_kw)
+    bin_fn, out_fn = wd / f"{tag}.bin", wd / f"{tag}.out"
+    c.write(bin_fn)
+    steps = int(round(seconds / (c.dx / c.us)))
+    pr = subprocess.run([str(GPU_EXE), str(bin_fn), str(out_fn), str(steps), str(int(round(steps * avg_from))), "-"],
+                        capture_output=True, text=True)
+    if pr.returncode != 0:
+        raise RuntimeError(f"GPU solver failed: {pr.stdout} {pr.stderr}")
+    r = read_out(out_fn, rho=float(profile.get("rho", RHO_DEFAULT)))
+    o = analyze_profile(profile, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir)
+    if not keep:
+        for f in (bin_fn, out_fn, Path(str(out_fn) + ".log")):
+            f.unlink(missing_ok=True)
+    return o, dict(c=c, X=X, Y=Y, Z=Z, I=I, F=F, r=r, hx_meta=hx_meta, rpm=used_rpm, dirs=used_dir,
+                   steps=steps, stdout=pr.stdout.strip())
 
 
 # ==============================================================================
@@ -568,7 +727,9 @@ def export_air_profile(out_path, name, profile, r, c, X, Y, Z, o, used_rpm, used
         "watts": watts_map,
         "fans": {k: used_rpm[k] * used_dir[k] for k in used_rpm},
         "heat": o["heat_err"],
-        "mass": 0.005,
+        "mass": o.get("mass_err"),
+        "wall_loss_w": round(o.get("wall_loss", 0.0), 1),
+        "chips": {k[3:]: round(v, 1) for k, v in o.items() if k.startswith("Tj_")},
         "n": list(sol.shape[::-1]),
         "vmax": vm,
         "studio_meta": studio_meta or {},

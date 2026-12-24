@@ -1,6 +1,7 @@
 // Ultra-fast Zero-Sync GPU Thermal-Fluid LBM Solver (OpenCL C)
 // D3Q19 Regularized LBM + Smagorinsky LES + Actuator-Disk Fans (P-Q + Swirl)
-// + Anisotropic Porous Media + Boussinesq Buoyancy + 2nd-order Van Leer TVD Energy + HX
+// + Anisotropic Porous Media + Boussinesq Buoyancy + 2nd-order Van Leer TVD Energy
+// + Velocity-dependent heat exchangers + case-wall heat loss
 
 #define Q 19
 
@@ -74,7 +75,17 @@ __kernel void init_fields(
     if (!fl[c] && x > 0 && y > 0 && z > 0 && x < nx - 1 && y < ny - 1 && z < nz - 1) {
         for (int i = 0; i < Q; i++) {
             long nb = id3(x - cx[i], y - cy[i], z - cz[i], nx, ny);
-            if (fl[nb] == 1) mask |= (1u << i);
+            int blocked = (fl[nb] == 1);
+            // A diagonal link that squeezes between two edge-touching solid cells would leak
+            // through staircase walls (tilted baffles, curved corners): bounce it back too.
+            if (!blocked) {
+                int s = 0, nz_ = 0;
+                if (cx[i]) { nz_++; s += (fl[id3(x - cx[i], y, z, nx, ny)] == 1); }
+                if (cy[i]) { nz_++; s += (fl[id3(x, y - cy[i], z, nx, ny)] == 1); }
+                if (cz[i]) { nz_++; s += (fl[id3(x, y, z - cz[i], nx, ny)] == 1); }
+                blocked = (nz_ == 2 && s == 2);
+            }
+            if (blocked) mask |= (1u << i);
         }
     }
     lm[c] = mask;
@@ -221,7 +232,11 @@ __kernel void lbm_step(
     float tau = t0f + tt + sp;
     float om = 1.0f / tau;
     float k1 = 4.5f * (1.0f - om);
-    float k2 = 1.0f - 0.5f * om;
+    // Body-force weight. The regularised collision rebuilds f from (rho, v, Pi) only, i.e. it drops the
+    // non-equilibrium momentum -F/2. With v = m/rho + F/2 already in the equilibrium, the remaining
+    // half must be added in full: post-collision momentum = rho v + F/2 = m + F for every tau.
+    // (Guo's BGK weight 1 - om/2 would tend to 0 here and apply only ~half of every force.)
+    float k2 = 0.5f;
 
     float tr = (pxx + pyy + pzz) * (1.0f / 3.0f);
     pxx -= tr; pyy -= tr; pzz -= tr;
@@ -399,12 +414,23 @@ __kernel void update_fans_gpu(
         float p = (qv < 0.0f) ? fs.Pmax * (1.0f - fs.a * qv)
                               : fs.Pmax * (1.0f - fs.a * qv - (1.0f - fs.a) * qv * qv);
         float v = q_cur / fmax(fs.A, 1e-9f);
-        p += fs.kex * 0.5f * rho0 * v * v;
+        // Shaft torque comes from the real total pressure rise (static curve + outlet dynamic head).
+        // kex only compensates losses of the discretised rotor, so it must not add swirl.
+        float p_aero = fmax(p, 0.0f) + 0.5f * rho0 * v * v;
+        p += fs.kex * 0.5f * rho0 * v * fabs(v);   // opposes the numerical loss in either direction
         fp[k] = p;
         float acc = p / (rho0 * fmax(fs.L, 1e-9f));
         FD[k].zf = acc * dt / us;
-        FD[k].zs = (fs.eta > 0.0f) ? (acc * v / (fs.eta * fs.om) * dt / us / dx) : 0.0f;
+        FD[k].zs = (fs.eta > 0.0f) ? (p_aero / (rho0 * fmax(fs.L, 1e-9f)) * fmax(v, 0.0f) / (fs.eta * fs.om) * dt / us / dx) : 0.0f;
     }
+}
+
+// Local air-side conductance relative to the reference point: (|u| / u_ref)^m.
+// hw[2*i] = u_ref (lattice units, 0 = constant UA), hw[2*i+1] = m. Floor = natural convection in a stalled core.
+inline float hx_weight(__global const float* hw, int hi, float u, float v, float w) {
+    float ur = hw[2 * hi];
+    if (ur <= 0.0f) return 1.0f;
+    return clamp(pow(sqrt(u * u + v * v + w * w) / ur, hw[2 * hi + 1]), 0.15f, 4.0f);
 }
 
 // One workgroup per heat exchanger (nh workgroups x 256 threads): updates HX temp entirely on GPU!
@@ -419,7 +445,12 @@ __kernel void update_hx_gpu(
     __global float* hxT,
     __global float* hxa,
     __global float* hq,
-    __global float* hf
+    __global float* hf,
+    __global const float* hw,
+    __global const float* ux,
+    __global const float* uy,
+    __global const float* uz,
+    __global float* hua
 ) {
     int i = get_group_id(0);
     if (i >= nh) return;
@@ -429,27 +460,30 @@ __kernel void update_hx_gpu(
     int beg = hx_offsets[i];
     int end = hx_offsets[i + 1];
 
-    float psum = 0.0f;
+    float psum = 0.0f, wsum = 0.0f;
     for (int j = beg + lid; j < end; j += lsz) {
-        psum += T[hx_cells[j]];
+        long c = hx_cells[j];
+        float w = hx_weight(hw, i + 1, ux[c], uy[c], uz[c]);
+        psum += w * T[c];
+        wsum += w;
     }
 
-    __local float lbuf[256];
-    lbuf[lid] = psum;
+    __local float lbuf[256], wbuf[256];
+    lbuf[lid] = psum; wbuf[lid] = wsum;
     barrier(CLK_LOCAL_MEM_FENCE);
     for (int stride = lsz >> 1; stride > 0; stride >>= 1) {
-        if (lid < stride) lbuf[lid] += lbuf[lid + stride];
+        if (lid < stride) { lbuf[lid] += lbuf[lid + stride]; wbuf[lid] += wbuf[lid + stride]; }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
     if (lid == 0) {
-        int cnt = end - beg;
         float vc = dx * dx * dx;
-        float t_hx = (hxW[i] / hxV[i] / vc + lbuf[0]) / (float)(cnt > 0 ? cnt : 1);
+        float ws = fmax(wbuf[0], 1e-6f);
+        float t_hx = (hxW[i] / hxV[i] / vc + lbuf[0]) / ws;
         hxT[i] = t_hx;
         hq[i + 1] = hxV[i] / (rho0 * 1006.0f) * dt * ml;
         hf[i + 1] = t_hx;
-        if (do_avg) hxa[i] += t_hx;
+        if (do_avg) { hxa[i] += t_hx; hua[i] += hxV[i] * vc * ws; }
     }
 }
 
@@ -474,7 +508,8 @@ __kernel void temp_step(
     __global float* T2,
     __global const float* hq,
     __global const float* hf,
-    __global float* A4
+    __global float* A4,
+    __global const float* hw
 ) {
     int x = get_global_id(0) + 1;
     int y = get_global_id(1) + 1;
@@ -521,7 +556,8 @@ __kernel void temp_step(
     #undef DO_FACE
 
     uchar hi = hx[c];
-    float tn_val = tc - ml * sum + ml * dt * qs[c] + hq[hi] * (hf[hi] - tc);
+    float tn_val = tc - ml * sum + ml * dt * qs[c];
+    if (hi) tn_val += hq[hi] * hx_weight(hw, hi, ux[c], uy[c], uz[c]) * (hf[hi] - tc);
     T2[c] = tn_val;
     if (do_avg) A4[c] += tn_val;
 }

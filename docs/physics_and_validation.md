@@ -1,13 +1,80 @@
-# Physics Model & Experimental Validation
+# Physics model, checks and limits
 
-## Governing Equations (`solver/lbm_kernel.cl`)
-1. **Fluid Flow**: D3Q19 Regularized Lattice Boltzmann Method (LBM) with non-equilibrium stress tensor regularization ($\Pi^{(1)}$) for high-Reynolds-number numerical stability without artificial viscosity blow-up.
-2. **Turbulence**: Smagorinsky-Lilly Large Eddy Simulation (LES, $C_s = 0.17$), computing local eddy viscosity $\nu_t$ directly from the regularized strain-rate tensor and coupling it to turbulent thermal diffusivity $\alpha_t = \nu_t / \mathrm{Pr}_t$ ($\mathrm{Pr}_t = 0.85$).
-3. **Fan Actuator Disks**: Every fan (case, radiator, GPU, PSU) is modeled with a quadratic P-Q curve $\Delta P(Q) = P_{\max}(1 - aq - (1-a)q^2) + k_{\text{ex}}\frac{1}{2}\rho v^2$ plus blade swirl tangential forcing ($\eta = 0.55$). Operating points converge self-consistently against case backpressure.
-4. **Anisotropic Porous Media**: Darcy-Forchheimer resistance ($C_j |u_j| u_j + D_j u_j$) integrated semi-implicitly per axis for GPU fin arrays (1.6 mm pitch), AIO radiators, air-cooler stacks, cable bundles, and Idelchik perforated dust filters.
-5. **Coupled Thermal Transport**: 2nd-order Van Leer TVD finite-volume advection-diffusion with Boussinesq buoyancy ($F_z = g\beta\Delta T$) and coupled lumped heat-exchanger nodes (GPU heatsink + AIO radiator / CPU tower).
+All temperatures are °C above room air. Everything on this page can be reproduced with the scripts named next to it.
 
-## Validation Highlights (FRAME 4500X / RTX 5090 500W / Ryzen 9 9950X3D2 131W)
-- **Performance**: 3,550–4,150 MLUPS on NVIDIA GeForce RTX 5090 via zero-sync OpenCL C kernels.
-- **Grid Independence (4.0 mm vs 2.5 mm / 9.27M cells)**: All primary metrics agree within **0.2–0.5 °C** (`Tin_rad: +10.51 vs +10.19 °C`, `Tin_gpu: +13.28 vs +13.50 °C`, `Thx_gpu: +31.79 vs +31.56 °C`).
-- **Conservation**: Heat balance error 0.3–1.7%, mass conservation error 0.0–0.8%.
+## Model
+
+| Part | Treatment | File |
+|---|---|---|
+| Air flow | D3Q19 regularized LBM with body force, Smagorinsky LES (Cs = 0.17), half-way bounce-back walls | `solver/lbm_kernel.cl` |
+| Fans | Actuator disk: quadratic P-Q curve scaled with rpm (Q ~ n, P ~ n²), rotor loss factor `kex` from the virtual test bench, swirl with a blade efficiency of 0.55 | `update_fans_gpu` |
+| Filters, meshes, fins, cables | Darcy-Forchheimer resistance per axis; perforated plates after Idelchik | `studio/profile_engine.py` |
+| Heat transport | Van Leer TVD finite volumes, turbulent Prandtl number 0.85, Boussinesq buoyancy | `temp_step` |
+| GPU heatsink, radiator, CPU tower | One temperature per exchanger. `ua` is the conductance at the core speed `u_ref`; locally it follows (u/u_ref)^0.5, so slower fans also cool worse | `update_hx_gpu` |
+| VRM, memory, chipset | Declared loss, released where air moves past the part | `components` in the profile |
+| Case panels | Heat loss to the room, U = 4 W/m²K | `wall_U` |
+
+The time step is `dx / us`. `us` is at least 40 m/s and rises automatically for fast fans, so the local lattice speed stays in the stable range.
+
+## Checks
+
+### Solver against known answers (`python tests/run_tests.py`)
+
+| Case | Reference | Accepted deviation |
+|---|---|---|
+| Laminar channel | exact parabola | 1 % |
+| Screen in a duct, K = 3 and K = 100 | K·ρu²/2 | 3 % |
+| Closed diagonal wall | no flow | 0.15 m³/h |
+| Fan, free delivery / loaded | catalogue curve | 3 % / 12 % of Pmax |
+| Three complete PCs | heat / volume balance | 4 % / 3 % |
+
+The balances only show that nothing is lost inside the calculation. They are not an error against a real PC.
+
+### Fans (`python scripts/fan_bench.py`)
+
+`kex` is calibrated on free delivery only. The loaded points were not used for calibration. Over three fan sizes, four grids and three loads, the chamber pressure deviates from the catalogue curve by at most 6.8 % of Pmax.
+
+### Grid, time step, room size (`python scripts/convergence.py`)
+
+Difference from the 2.5 mm result, 10 s simulated:
+
+| Case | dx | GPU intake | GPU fins | Coolant / CPU tower | Air at VRM | Air at memory |
+|---|---:|---:|---:|---:|---:|---:|
+| FRAME 4500X, 360 mm AIO | 5 mm | +4.0 | +4.4 | +0.8 | -4.1 | +3.5 |
+| | 4 mm | -0.3 | +0.5 | +0.1 | +2.4 | -1.3 |
+| | 3 mm | -1.2 | -0.9 | -0.1 | -1.4 | -3.2 |
+| ATX mesh, air cooled | 5 mm | +1.6 | +1.9 | +3.1 | +3.3 | +4.3 |
+| | 4 mm | +0.9 | +1.1 | +0.7 | +1.3 | +2.7 |
+| | 3 mm | -0.1 | -0.1 | +1.3 | +0.7 | +2.2 |
+| mATX, 240 mm AIO | 5 mm | +0.9 | +2.4 | +1.0 | -1.7 | +1.2 |
+| | 4 mm | +1.1 | +1.5 | +0.5 | -0.7 | +0.5 |
+| | 3 mm | +0.8 | +1.2 | +0.1 | -1.7 | -0.9 |
+
+Other settings, FRAME 4500X at 4 mm:
+
+| Change | GPU intake | GPU fins | Coolant |
+|---|---:|---:|---:|
+| time step halved (`us` 40 → 80) | +1.4 | +1.3 | +0.8 |
+| room margin 60 → 200 mm | +0.7 | +0.8 | +0.7 |
+| simulated time 10 → 40 s | -0.2 | -0.2 | -0.0 |
+
+Working rule for 4 mm and finer: **about ±1.5 °C for GPU intake, GPU fins and coolant, about ±3 °C for the air around VRM and memory.** Do not rank two designs whose difference is smaller than that. 5 mm is too coarse for final numbers.
+
+## What is not validated
+
+- **There is no validation against a steady measurement of a real PC yet.** The numerical uncertainty above does not include errors in the inputs: fan curves, filter resistance, `ua`, heat loads, gaps and cable routing.
+- `ua` of the coolers is an estimate. An error in `ua` shifts the fin and coolant temperature by W/ua, but hardly changes the air flow.
+- VRM, memory and chipset values are **air temperatures around the part**, not the temperature a sensor reports.
+- Not modelled: radiation between parts, the inside of the PSU and of drives, heat conduction through the motherboard, pump and coolant dynamics.
+- The noise figure is a fan-law index (50·log10 of rpm), not an acoustic calculation.
+
+To test the model on your PC, run each load for 15–20 minutes, change one thing (for example, turn the rear fan around), measure again, and compare with `scripts/compare_measurement.py`. One operating point is used to fit the chip-to-cooler resistance; only the other points count as evidence.
+
+## Corrections
+
+Results published before this version are superseded. The main causes were:
+
+1. Body forces (fan thrust, porous resistance, buoyancy) were applied at about half strength.
+2. On coarse grids glass, front panel and thin inner walls could be missing, and the PSU exhaust was blocked.
+3. The cooler conductance did not depend on fan speed, and heat loss through the panels was missing.
+4. The former "0.3 % error" was a heat balance of one run, not a comparison with measurements.
