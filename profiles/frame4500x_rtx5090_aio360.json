@@ -1,0 +1,115 @@
+{
+  "id": "frame4500x_rtx5090_aio360",
+  "name": "FRAME 4500X / RTX 5090 / 360mm AIO",
+  "description": "Panoramic curved-glass mid-tower with dual 140mm side intake, 360mm top AIO, RTX 5090 (500W), and C1 3D-printed baffle kit.",
+  "ambient_c": 20.2,
+  "rho": 1.19,
+  "desk_gap": 23,
+  "front_corner_radius": 34,
+  "interior": {"x": [-121, 122], "y": [-246, 238], "z": [23, 476]},
+  "openings": [
+    {"name": "floor",  "axis": 2, "at": 23,  "box": [-79, 29, -138, -36], "open": 0.55, "dust_filter": true},
+    {"name": "psuin",  "axis": 2, "at": 23,  "box": [-65, 71, 85, 211],   "open": 0.55, "dust_filter": true},
+    {"name": "rear",   "axis": 1, "at": 238, "box": [-98, 16, 283, 397],  "open": 0.50, "dust_filter": false},
+    {"name": "rear_slot", "axis": 1, "at": 238, "box": [-36, 46, 127, 173], "open": 0.55, "dust_filter": false},
+    {"name": "psuout", "axis": 1, "at": 238, "box": [-65, 71, 37, 99],    "open": 0.55, "dust_filter": false},
+    {"name": "right",  "axis": 0, "at": 122, "box": [-229, -33, 41, 443], "open": 0.62, "dust_filter": true},
+    {"name": "top",    "axis": 2, "at": 476, "box": [-109, 111, -213, 223], "open": 0.62, "dust_filter": false}
+  ],
+  "solids": [
+    {"name": "Cable Chamber Wall", "box": [89, 113, -28, 238, 24, 457], "color": [58, 64, 74], "hide_mesh": true},
+    {"name": "Side Fan Bracket",   "box": [112, 115, -234, -28, 24, 457], "color": [58, 64, 74], "hide_mesh": true},
+    {"name": "Top Rad Frame",      "box": [-119, 121, -245, 239, 456, 460], "color": [52, 58, 66], "hide_mesh": true},
+    {"name": "PSU Shroud Top",     "box": [-79, 87, -20, 238, 119, 124], "color": [64, 70, 80]},
+    {"name": "PSU Shroud Front",   "box": [-79, 87, -21, -17, 23, 122], "color": [60, 66, 76]},
+    {"name": "PSU Shroud Side",    "box": [-80, -76, -20, 238, 23, 122], "color": [60, 66, 76]},
+    {"name": "PSU Unit",           "box": [-72, 78, 58, 236, 25, 111], "color": [46, 52, 60]},
+    {"name": "Motherboard",        "box": [80, 88, -8, 236, 123, 428], "color": [54, 62, 74]},
+    {"name": "Rear IO Cover",      "box": [39, 87, 196, 236, 265, 423], "color": [72, 80, 92]},
+    {"name": "VRM Heatsink",       "box": [44, 87, 86, 196, 393, 423], "color": [110, 122, 138]},
+    {"name": "AIO Pump Block",     "box": [2, 80, 68, 142, 298, 372], "color": [84, 96, 112]},
+    {"name": "DDR5 RAM",           "box": [30, 80, 20, 46, 272, 405], "color": [96, 112, 132]},
+    {"name": "RTX 5090 Shroud",    "box": [-76, 62, -122, 236, 161, 236], "color": [78, 86, 98]},
+    {"name": "360mm Radiator Frame", "box": [-99, 21, -200, 200, 427, 457], "color": [66, 74, 86]},
+    {"name": "Existing GPU Guide", "box": [-83, -79, -95, 236, 131, 164], "color": [70, 76, 86]}
+  ],
+  "voids": [
+    {"name": "Side Fan Holes",     "box": [110, 117, -169, -35, 41, 405]},
+    {"name": "Top Rad Cutout",     "box": [-96, 18, -175, 187, 454, 462]},
+    {"name": "PSU Shroud Front Vent", "box": [-72, 80, -23, -15, 66, 111]},
+    {"name": "Shroud Fan Cutouts", "box": [-73, 41, -2, 232, 117, 126]},
+    {"name": "PSU Interior",       "box": [-68, 74, 62, 232, 28, 108]},
+    {"name": "GPU Fan Chamber",    "box": [-60, 46, -113, 229, 158, 188]},
+    {"name": "GPU Flowthru Top",   "box": [-59, 45, -103, 15, 224, 240]},
+    {"name": "GPU Glass Window",   "box": [-78, -68, -103, 220, 197, 229]},
+    {"name": "GPU MB Window",      "box": [54, 64, -103, 220, 197, 229]}
+  ],
+  "late_solids": [
+    {"name": "GPU Power Connector", "box": [-77, -50, 71, 95, 218, 232], "color": [48, 52, 60]}
+  ],
+  "hoses": [
+    {"radius": 6.3, "pts": [[-71,-187,405],[-71,-186,380],[-68,-160,325],[-60,-85,278],[-48,5,270],[-32,56,283],[0,60,292],[27,64,302]]},
+    {"radius": 6.3, "pts": [[-7,-187,405],[-7,-186,380],[-7,-165,320],[-10,-95,268],[-12,-10,258],[-6,42,264],[12,62,276],[28,82,288]]}
+  ],
+  "porous_zones": [
+    {"name": "gpu_fins", "box": [-73, 59, -103, 220, 187, 229], "K": [3.5, 0.0, 2.0], "L": 0.066, "D": [115.0, 20000.0, 115.0], "hx": {"id": "gpu", "watts": 500, "ua": 116}, "color": [126, 134, 146]},
+    {"name": "rad_core", "box": [-95, 17, -170, 176, 427, 457], "K": [0.0, 0.0, 2.69], "L": 0.030, "D": [20000.0, 20000.0, 170.9], "hx": {"id": "cpu", "watts": 131, "ua": 70}, "color": [92, 102, 116]},
+    {"name": "psu_core", "box": [-68, 74, 62, 232, 54, 107], "K": [4.0, 4.0, 4.0], "L": 0.10, "D": [10.0, 10.0, 10.0]},
+    {"name": "cables",   "box": [-75, 85, -16, 56, 26, 118], "K": [3.0, 3.0, 3.0], "L": 0.10, "D": [10.0, 10.0, 10.0]}
+  ],
+  "heat_sources": [
+    {"id": "board", "watts": 40, "box": [58, 80, -8, 236, 125, 428]},
+    {"id": "psu",   "watts": 55, "box": [-68, 74, 62, 232, 54, 107]}
+  ],
+  "fans": [
+    {"id": "top0",    "name": "上面ファン前", "group": "top",     "axis": 2, "dir": 1,  "center": [-39, -114, 414.5], "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 107.3, "pmax": 30.8, "rpm0": 1800, "rpm": 1547, "noise_db": 22.5, "sgn": -1, "reversible": true},
+    {"id": "top1",    "name": "上面ファン中", "group": "top",     "axis": 2, "dir": 1,  "center": [-39, 6, 414.5],    "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 107.3, "pmax": 30.8, "rpm0": 1800, "rpm": 1547, "noise_db": 22.5, "sgn": -1, "reversible": true},
+    {"id": "top2",    "name": "上面ファン後", "group": "top",     "axis": 2, "dir": 1,  "center": [-39, 126, 414.5],  "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 107.3, "pmax": 30.8, "rpm0": 1800, "rpm": 1547, "noise_db": 22.5, "sgn": -1, "reversible": true},
+    {"id": "side_hi", "name": "側面上 140mm", "group": "side_hi", "axis": 0, "dir": -1, "center": [98.5, -102, 334],  "size": 140, "bore": 134, "hub": 50, "thick": 25, "qmax": 166.5, "pmax": 50.0, "rpm0": 2650, "rpm": 1190, "noise_db": 28.0, "sgn": 1,  "reversible": true},
+    {"id": "side_lo", "name": "側面下 140mm", "group": "side_lo", "axis": 0, "dir": -1, "center": [98.5, -102, 194],  "size": 140, "bore": 134, "hub": 50, "thick": 25, "qmax": 166.5, "pmax": 50.0, "rpm0": 2650, "rpm": 1190, "noise_db": 28.0, "sgn": 1,  "reversible": true},
+    {"id": "rear",    "name": "背面 120mm",   "group": "rear",    "axis": 1, "dir": -1, "center": [-41, 223, 340],    "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 107.3, "pmax": 30.8, "rpm0": 1800, "rpm": 1599, "noise_db": 22.6, "sgn": -1, "reversible": true},
+    {"id": "cover_f", "name": "カバー上 前",  "group": "cover_f", "axis": 2, "dir": 1,  "center": [-16, 55, 132.5],   "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 131.0, "pmax": 67.7, "rpm0": 3000, "rpm": 811,  "noise_db": 25.0, "sgn": -1, "reversible": true},
+    {"id": "cover_r", "name": "カバー上 後",  "group": "cover_r", "axis": 2, "dir": 1,  "center": [-16, 175, 132.5],  "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 131.0, "pmax": 67.7, "rpm0": 3000, "rpm": 811,  "noise_db": 25.0, "sgn": -1, "reversible": true},
+    {"id": "gpu0",    "name": "GPUファン前",  "group": "gpu",     "axis": 2, "dir": 1,  "center": [-7, -60, 173],     "size": 106, "bore": 101, "hub": 38, "thick": 17.5, "qmax": 64.0, "pmax": 25.0, "rpm0": 1800, "rpm": 1689, "noise_db": 28.0, "sgn": -1, "reversible": false, "exclude_from_case_noise": true, "clear_through": 8},
+    {"id": "gpu1",    "name": "GPUファン中",  "group": "gpu",     "axis": 2, "dir": 1,  "center": [-7, 58, 173],      "size": 106, "bore": 101, "hub": 38, "thick": 17.5, "qmax": 64.0, "pmax": 25.0, "rpm0": 1800, "rpm": 1689, "noise_db": 28.0, "sgn": 1,  "reversible": false, "exclude_from_case_noise": true, "clear_through": 8},
+    {"id": "gpu2",    "name": "GPUファン後",  "group": "gpu",     "axis": 2, "dir": 1,  "center": [-7, 176, 173],     "size": 106, "bore": 101, "hub": 38, "thick": 17.5, "qmax": 64.0, "pmax": 25.0, "rpm0": 1800, "rpm": 1689, "noise_db": 28.0, "sgn": -1, "reversible": false, "exclude_from_case_noise": true, "clear_through": 8},
+    {"id": "psu",     "name": "電源ファン",   "group": "psu",     "axis": 2, "dir": 1,  "center": [3, 152, 41],       "size": 140, "bore": 134, "hub": 48, "thick": 24, "qmax": 115.0, "pmax": 16.0, "rpm0": 1400, "rpm": 900, "noise_db": 20.0, "sgn": -1, "reversible": false, "exclude_from_case_noise": true, "clear_through": 18}
+  ],
+  "probes": {
+    "rad_in": [-95, 17, -174, 186, 392, 404],
+    "gpu_in": [-58, 44, -110, 224, 150, 162],
+    "vrm":    [25, 48, 86, 210, 375, 425],
+    "mem":    [25, 80, 15, 52, 273, 403],
+    "pch":    [50, 80, 0, 195, 135, 275]
+  },
+  "labels": [
+    ["360mmラジエーター", -39, -120, 442],
+    ["RTX 5090", -64, 55, 200],
+    ["側面上 140mm", 98, -102, 334],
+    ["側面下 140mm", 98, -102, 194],
+    ["背面ファン", -41, 224, 340],
+    ["VRM", 55, 145, 405],
+    ["メモリ", 52, 33, 340],
+    ["電源(PSU)", 0, 150, 65]
+  ],
+  "baffle_modules": {
+    "glass_skirt": {
+      "label": "ガラス側スカート (熱風逆流遮断)",
+      "desc": "GPU側面〜ガラス壁の43mm隙間をZ=186mmで仕切り、GPU吸気への再循環を遮断",
+      "primitives": [{"name": "glass_skirt", "type": "box", "box": [-120, -77, -100, 235, 184, 188]}]
+    },
+    "mb_lip": {
+      "label": "GPU-マザー間シールリブ",
+      "desc": "GPU基板側の18mm隙間からの熱風落ち込みを遮断",
+      "primitives": [{"name": "mb_lip_full", "type": "box", "box": [62, 79, 20, 225, 184, 188]}]
+    },
+    "rear_duct": {
+      "label": "背面排気誘導キャノピーダクト",
+      "desc": "GPU排熱を背面排気へ集中誘導しつつVRM冷気レーンを開放",
+      "primitives": [
+        {"name": "duct_roof", "type": "poly_extrude_x", "pts_yz": [[-105, 244], [-20, 260], [65, 295], [140, 355], [210, 396]], "x_range": [-120, -52], "thick": 3.0},
+        {"name": "duct_canopy", "type": "poly_extrude_x", "pts_yz": [[85, 320], [150, 368], [210, 396]], "x_range": [-52, 35], "thick": 3.0}
+      ]
+    }
+  }
+}

@@ -1,0 +1,607 @@
+// Ultra-fast Zero-Sync GPU Thermal-Fluid LBM Solver (OpenCL C)
+// D3Q19 Regularized LBM + Smagorinsky LES + Actuator-Disk Fans (P-Q + Swirl)
+// + Anisotropic Porous Media + Boussinesq Buoyancy + 2nd-order Van Leer TVD Energy + HX
+
+#define Q 19
+
+__constant int cx[Q] = {0, 1,-1, 0, 0, 0, 0, 1,-1, 1,-1, 1,-1, 1,-1, 0, 0, 0, 0};
+__constant int cy[Q] = {0, 0, 0, 1,-1, 0, 0, 1,-1,-1, 1, 0, 0, 0, 0, 1,-1, 1,-1};
+__constant int cz[Q] = {0, 0, 0, 0, 0, 1,-1, 0, 0, 0, 0, 1,-1,-1, 1, 1,-1,-1, 1};
+__constant int op[Q] = {0, 2, 1, 4, 3, 6, 5, 8, 7,10, 9,12,11,14,13,16,15,18,17};
+__constant float wt[Q] = {
+    1.0f/3.0f,
+    1.0f/18.0f, 1.0f/18.0f, 1.0f/18.0f, 1.0f/18.0f, 1.0f/18.0f, 1.0f/18.0f,
+    1.0f/36.0f, 1.0f/36.0f, 1.0f/36.0f, 1.0f/36.0f, 1.0f/36.0f, 1.0f/36.0f,
+    1.0f/36.0f, 1.0f/36.0f, 1.0f/36.0f, 1.0f/36.0f, 1.0f/36.0f, 1.0f/36.0f
+};
+
+typedef struct {
+    float C[3];
+    float D[3];
+    int fan;
+    int pad;
+} ZoneCL;
+
+typedef struct {
+    float Qmax, Pmax, a, kex;
+    float A, L, om, eta;
+    float c0, c1, c2, pad0;
+    float n0, n1, n2, pad1;
+    int sgn, fcnt, pad2, pad3;
+} FanSpecCL;
+
+typedef struct {
+    float c0, c1, c2, pad0;
+    float n0, n1, n2, pad1;
+    float zf, zs;
+    int sgn, pad2;
+} FanDynCL;
+
+inline long id3(int x, int y, int z, int nx, int ny) {
+    return (long)x + (long)nx * ((long)y + (long)ny * (long)z);
+}
+
+inline void atomic_add_f(__global float* addr, float val) {
+    union { unsigned int u32; float f32; } next, expected, current;
+    current.f32 = *addr;
+    do {
+        expected.f32 = current.f32;
+        next.f32 = expected.f32 + val;
+        current.u32 = atomic_cmpxchg((volatile __global unsigned int*)addr, expected.u32, next.u32);
+    } while (current.u32 != expected.u32);
+}
+
+__kernel void init_fields(
+    const int nx, const int ny, const int nz, const long P,
+    __global const uchar* fl,
+    __global uint* lm,
+    __global float* f0,
+    __global float* f1,
+    __global float* ux,
+    __global float* uy,
+    __global float* uz,
+    __global float* rh,
+    __global float* nt,
+    const int has_ini
+) {
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    int z = get_global_id(2);
+    if (x >= nx || y >= ny || z >= nz) return;
+    long c = id3(x, y, z, nx, ny);
+
+    uint mask = 0u;
+    if (!fl[c] && x > 0 && y > 0 && z > 0 && x < nx - 1 && y < ny - 1 && z < nz - 1) {
+        for (int i = 0; i < Q; i++) {
+            long nb = id3(x - cx[i], y - cy[i], z - cz[i], nx, ny);
+            if (fl[nb] == 1) mask |= (1u << i);
+        }
+    }
+    lm[c] = mask;
+    nt[c] = 0.0f;
+
+    float a = 0.0f, b = 0.0f, d = 0.0f;
+    if (has_ini && !fl[c]) {
+        a = ux[c]; b = uy[c]; d = uz[c];
+    } else {
+        ux[c] = 0.0f; uy[c] = 0.0f; uz[c] = 0.0f;
+    }
+    rh[c] = 1.0f;
+    float s = 1.5f * (a * a + b * b + d * d);
+    for (int i = 0; i < Q; i++) {
+        float e = 3.0f * (cx[i] * a + cy[i] * b + cz[i] * d);
+        float feq = wt[i] * (1.0f + e + 0.5f * e * e - s);
+        f0[(long)i * P + c] = feq;
+        f1[(long)i * P + c] = feq;
+    }
+}
+
+// Pure memory-bandwidth-bound LBM step (ZERO atomics!)
+__kernel void lbm_step(
+    const int nx, const int ny, const int nz, const long P,
+    const float t0f, const float cs18, const float gbl,
+    const int sponge,
+    const int bc0, const int bc1, const int bc2, const int bc3, const int bc4, const int bc5,
+    const int mac, const int do_avg,
+    __global const float* src,
+    __global float* dst,
+    __global const uchar* fl,
+    __global const uchar* zn,
+    __global const uint* lm,
+    __global const float* T,
+    __constant const ZoneCL* Z,
+    __global const FanDynCL* FD,
+    __global float* ux,
+    __global float* uy,
+    __global float* uz,
+    __global float* rh,
+    __global float* nt,
+    __global float* A0,
+    __global float* A1,
+    __global float* A2,
+    __global float* A3,
+    __global float* A5
+) {
+    int x = get_global_id(0) + 1;
+    int y = get_global_id(1) + 1;
+    int z = get_global_id(2) + 1;
+    if (x >= nx - 1 || y >= ny - 1 || z >= nz - 1) return;
+
+    long c = id3(x, y, z, nx, ny);
+    if (fl[c]) {
+        if (mac) {
+            ux[c] = 0.0f; uy[c] = 0.0f; uz[c] = 0.0f;
+            rh[c] = 1.0f; nt[c] = 0.0f;
+        }
+        return;
+    }
+
+    uint m = lm[c];
+    float g[Q];
+    #pragma unroll
+    for (int i = 0; i < Q; i++) {
+        long off = (long)cx[i] + (long)nx * ((long)cy[i] + (long)ny * (long)cz[i]);
+        g[i] = (m & (1u << i)) ? src[(long)op[i] * P + c] : src[(long)i * P + c - off];
+    }
+
+    float r = g[0]+g[1]+g[2]+g[3]+g[4]+g[5]+g[6]+g[7]+g[8]+g[9]+g[10]+g[11]+g[12]+g[13]+g[14]+g[15]+g[16]+g[17]+g[18];
+    float ax_m = g[1]-g[2]+g[7]-g[8]+g[9]-g[10]+g[11]-g[12]+g[13]-g[14];
+    float ay_m = g[3]-g[4]+g[7]-g[8]-g[9]+g[10]+g[15]-g[16]+g[17]-g[18];
+    float az_m = g[5]-g[6]+g[11]-g[12]-g[13]+g[14]+g[15]-g[16]-g[17]+g[18];
+
+    float ir = 1.0f / fmax(r, 1e-6f);
+    float fx_l = 0.0f, fy_l = 0.0f, fz_l = gbl * T[c];
+    float vx = ax_m * ir;
+    float vy = ay_m * ir;
+    float vz = az_m * ir + 0.5f * fz_l;
+
+    int zi = (int)zn[c];
+    if (zi != 0) {
+        ZoneCL zz = Z[zi];
+        if (zz.fan >= 0) {
+            FanDynCL fa = FD[zz.fan];
+            float px = (float)x - fa.c0;
+            float py = (float)y - fa.c1;
+            float pz = (float)z - fa.c2;
+            float pn = px * fa.n0 + py * fa.n1 + pz * fa.n2;
+            px -= pn * fa.n0; py -= pn * fa.n1; pz -= pn * fa.n2;
+            float r2 = px * px + py * py + pz * pz + 1e-6f;
+            float tg = (float)fa.sgn * fa.zs / r2;
+            float ex = fa.zf * fa.n0 + tg * (fa.n1 * pz - fa.n2 * py);
+            float ey = fa.zf * fa.n1 + tg * (fa.n2 * px - fa.n0 * pz);
+            float ez = fa.zf * fa.n2 + tg * (fa.n0 * py - fa.n1 * px);
+            fx_l += ex; fy_l += ey; fz_l += ez;
+            vx += 0.5f * ex; vy += 0.5f * ey; vz += 0.5f * ez;
+        }
+        if (zz.C[0] + zz.C[1] + zz.C[2] + zz.D[0] + zz.D[1] + zz.D[2] > 0.0f) {
+            float C0 = 0.5f * zz.C[0], D0 = 1.0f + 0.5f * zz.D[0];
+            float C1 = 0.5f * zz.C[1], D1 = 1.0f + 0.5f * zz.D[1];
+            float C2 = 0.5f * zz.C[2], D2 = 1.0f + 0.5f * zz.D[2];
+            float ux_n = vx * 2.0f / (D0 + sqrt(D0 * D0 + 4.0f * C0 * fabs(vx)));
+            float uy_n = vy * 2.0f / (D1 + sqrt(D1 * D1 + 4.0f * C1 * fabs(vy)));
+            float uz_n = vz * 2.0f / (D2 + sqrt(D2 * D2 + 4.0f * C2 * fabs(vz)));
+            fx_l += 2.0f * (ux_n - vx);
+            fy_l += 2.0f * (uy_n - vy);
+            fz_l += 2.0f * (uz_n - vz);
+            vx = ux_n; vy = uy_n; vz = uz_n;
+        }
+    }
+
+    float sp = 0.0f;
+    if (sponge > 0) {
+        int e = 999;
+        if (bc0 == 1 && x < e) e = x;
+        if (bc1 == 1 && nx - 1 - x < e) e = nx - 1 - x;
+        if (bc2 == 1 && y < e) e = y;
+        if (bc3 == 1 && ny - 1 - y < e) e = ny - 1 - y;
+        if (bc4 == 1 && z < e) e = z;
+        if (bc5 == 1 && nz - 1 - z < e) e = nz - 1 - z;
+        if (e < sponge) sp = 0.15f * (1.0f - (float)e / (float)sponge);
+    }
+
+    float pxx = g[1]+g[2]+g[7]+g[8]+g[9]+g[10]+g[11]+g[12]+g[13]+g[14];
+    float pyy = g[3]+g[4]+g[7]+g[8]+g[9]+g[10]+g[15]+g[16]+g[17]+g[18];
+    float pzz = g[5]+g[6]+g[11]+g[12]+g[13]+g[14]+g[15]+g[16]+g[17]+g[18];
+    float pxy = g[7]+g[8]-g[9]-g[10];
+    float pxz = g[11]+g[12]-g[13]-g[14];
+    float pyz = g[15]+g[16]-g[17]-g[18];
+
+    float fx = fx_l * r, fy = fy_l * r, fz = fz_l * r;
+    float r3 = r * (1.0f / 3.0f);
+    pxx -= r * vx * vx + r3 - vx * fx;
+    pyy -= r * vy * vy + r3 - vy * fy;
+    pzz -= r * vz * vz + r3 - vz * fz;
+    pxy -= r * vx * vy - 0.5f * (vx * fy + vy * fx);
+    pxz -= r * vx * vz - 0.5f * (vx * fz + vz * fx);
+    pyz -= r * vy * vz - 0.5f * (vy * fz + vz * fy);
+
+    float qq = sqrt(pxx*pxx + pyy*pyy + pzz*pzz + 2.0f*(pxy*pxy + pxz*pxz + pyz*pyz));
+    float tt = 0.5f * (sqrt(t0f * t0f + cs18 * qq * ir) - t0f);
+    float nut = fmin(tt * (1.0f / 3.0f), 0.03f);
+    float tau = t0f + tt + sp;
+    float om = 1.0f / tau;
+    float k1 = 4.5f * (1.0f - om);
+    float k2 = 1.0f - 0.5f * om;
+
+    float tr = (pxx + pyy + pzz) * (1.0f / 3.0f);
+    pxx -= tr; pyy -= tr; pzz -= tr;
+    float us2 = 1.5f * (vx * vx + vy * vy + vz * vz);
+    float uf = 3.0f * (vx * fx + vy * fy + vz * fz);
+
+    dst[0L * P + c] = wt[0] * (r * (1.0f - us2) - k2 * uf);
+    #define WR_EQ(i, cu, cf, H) { float e_ = 3.0f * (cu); dst[(long)(i) * P + c] = wt[i] * (r * (1.0f + e_ + 0.5f * e_ * e_ - us2) + k1 * (H) + k2 * (3.0f * (cf) * (1.0f + e_) - uf)); }
+    WR_EQ(1,  vx,     fx,      pxx)
+    WR_EQ(2, -vx,    -fx,      pxx)
+    WR_EQ(3,  vy,     fy,      pyy)
+    WR_EQ(4, -vy,    -fy,      pyy)
+    WR_EQ(5,  vz,     fz,      pzz)
+    WR_EQ(6, -vz,    -fz,      pzz)
+    WR_EQ(7,  vx+vy,  fx+fy,   pxx+pyy+2.0f*pxy)
+    WR_EQ(8, -vx-vy, -fx-fy,   pxx+pyy+2.0f*pxy)
+    WR_EQ(9,  vx-vy,  fx-fy,   pxx+pyy-2.0f*pxy)
+    WR_EQ(10, vy-vx,  fy-fx,   pxx+pyy-2.0f*pxy)
+    WR_EQ(11, vx+vz,  fx+fz,   pxx+pzz+2.0f*pxz)
+    WR_EQ(12,-vx-vz, -fx-fz,   pxx+pzz+2.0f*pxz)
+    WR_EQ(13, vx-vz,  fx-fz,   pxx+pzz-2.0f*pxz)
+    WR_EQ(14, vz-vx,  fz-fx,   pxx+pzz-2.0f*pxz)
+    WR_EQ(15, vy+vz,  fy+fz,   pyy+pzz+2.0f*pyz)
+    WR_EQ(16,-vy-vz, -fy-fz,   pyy+pzz+2.0f*pyz)
+    WR_EQ(17, vy-vz,  fy-fz,   pyy+pzz-2.0f*pyz)
+    WR_EQ(18, vz-vy,  fz-fy,   pyy+pzz-2.0f*pyz)
+    #undef WR_EQ
+
+    if (mac) {
+        ux[c] = vx; uy[c] = vy; uz[c] = vz;
+        rh[c] = r; nt[c] = nut;
+        if (do_avg) {
+            A0[c] += vx; A1[c] += vy; A2[c] += vz;
+            A3[c] += (r - 1.0f);
+            A5[c] += (vx * vx + vy * vy + vz * vz);
+        }
+    }
+}
+
+// Compact 1D shell boundary condition kernel (only runs on outer shell cells!)
+__kernel void lbm_bc_list(
+    const int n_bc, const int nx, const int ny, const int nz, const long P,
+    const int bc0, const int bc1, const int bc2, const int bc3, const int bc4, const int bc5,
+    const float uin0, const float uin1, const float uin2,
+    const int mac,
+    __global const int* bc_xyz,
+    __global float* dst,
+    __global const uchar* fl,
+    __global float* ux,
+    __global float* uy,
+    __global float* uz,
+    __global float* rh,
+    __global float* nt
+) {
+    int idx = get_global_id(0);
+    if (idx >= n_bc) return;
+    int x = bc_xyz[3 * idx + 0];
+    int y = bc_xyz[3 * idx + 1];
+    int z = bc_xyz[3 * idx + 2];
+
+    long c = id3(x, y, z, nx, ny);
+    if (fl[c] == 1) return;
+
+    int bc[6] = {bc0, bc1, bc2, bc3, bc4, bc5};
+    int X1 = x, Y1 = y, Z1 = z;
+    if (x == 0 && bc[0] == 2) X1 = nx - 2; else if (x == nx - 1 && bc[1] == 2) X1 = 1;
+    if (y == 0 && bc[2] == 2) Y1 = ny - 2; else if (y == ny - 1 && bc[3] == 2) Y1 = 1;
+    if (z == 0 && bc[4] == 2) Z1 = nz - 2; else if (z == nz - 1 && bc[5] == 2) Z1 = 1;
+
+    int face = -1;
+    if (X1 == 0) { X1 = 1; face = 0; }
+    if (X1 == nx - 1) { X1 = nx - 2; face = 1; }
+    if (Y1 == 0) { Y1 = 1; face = 2; }
+    if (Y1 == ny - 1) { Y1 = ny - 2; face = 3; }
+    if (Z1 == 0) { Z1 = 1; face = 4; }
+    if (Z1 == nz - 1) { Z1 = nz - 2; face = 5; }
+
+    long nb = id3(X1, Y1, Z1, nx, ny);
+    if (face < 0) {
+        for (int i = 0; i < Q; i++) dst[(long)i * P + c] = dst[(long)i * P + nb];
+        if (mac) { ux[c] = ux[nb]; uy[c] = uy[nb]; uz[c] = uz[nb]; nt[c] = nt[nb]; rh[c] = rh[nb]; }
+        return;
+    }
+    if (fl[nb] == 1) {
+        for (int i = 0; i < Q; i++) dst[(long)i * P + c] = wt[i];
+        ux[c] = 0.0f; uy[c] = 0.0f; uz[c] = 0.0f; rh[c] = 1.0f;
+        return;
+    }
+
+    int ty = bc[face];
+    float r = 0.0f, a = 0.0f, q = 0.0f, e = 0.0f;
+    float dnb[Q];
+    for (int i = 0; i < Q; i++) {
+        float v = dst[(long)i * P + nb];
+        dnb[i] = v;
+        r += v;
+        a += cx[i] * v;
+        q += cy[i] * v;
+        e += cz[i] * v;
+    }
+    float ir = 1.0f / fmax(r, 1e-6f);
+    a *= ir; q *= ir; e *= ir;
+
+    float r1 = 1.0f, a1 = a, q1 = q, e1 = e;
+    if (ty == 1) {
+        float un = (face == 0) ? a : (face == 1) ? -a : (face == 2) ? q : (face == 3) ? -q : (face == 4) ? e : -e;
+        if (un > 0.0f) {
+            r1 = 1.0f - 1.5f * un * un;
+            if (face < 2) { q1 = 0.0f; e1 = 0.0f; }
+            else if (face < 4) { a1 = 0.0f; e1 = 0.0f; }
+            else { a1 = 0.0f; q1 = 0.0f; }
+        }
+    } else if (ty == 3) {
+        r1 = r; a1 = uin0; q1 = uin1; e1 = uin2;
+    }
+
+    float s0 = 1.5f * (a * a + q * q + e * e);
+    float s1 = 1.5f * (a1 * a1 + q1 * q1 + e1 * e1);
+    for (int i = 0; i < Q; i++) {
+        float k = 3.0f * (cx[i] * a + cy[i] * q + cz[i] * e);
+        float l = 3.0f * (cx[i] * a1 + cy[i] * q1 + cz[i] * e1);
+        dst[(long)i * P + c] = wt[i] * (r1 * (1.0f + l + 0.5f * l * l - s1))
+                             + (dnb[i] - wt[i] * r * (1.0f + k + 0.5f * k * k - s0));
+    }
+    if (mac) { ux[c] = a1; uy[c] = q1; uz[c] = e1; nt[c] = nt[nb]; rh[c] = r1; }
+}
+
+// One workgroup per fan (32 workgroups x 256 threads): reduces fan velocity & updates P-Q curve entirely on GPU!
+__kernel void update_fans_gpu(
+    const int nf, const float us, const float dt, const float dx, const float rho0,
+    const float alpha_q, const int do_avg,
+    __global const int* fan_offsets,
+    __global const long* fan_cells,
+    __global const FanSpecCL* FS,
+    __global const float* ux,
+    __global const float* uy,
+    __global const float* uz,
+    __global float* fq,
+    __global float* fp,
+    __global float* qacc,
+    __global FanDynCL* FD
+) {
+    int k = get_group_id(0);
+    if (k >= nf) return;
+    int lid = get_local_id(0);
+    int lsz = get_local_size(0);
+
+    int beg = fan_offsets[k];
+    int end = fan_offsets[k + 1];
+    FanSpecCL fs = FS[k];
+
+    float psum = 0.0f;
+    for (int i = beg + lid; i < end; i += lsz) {
+        long c = fan_cells[i];
+        psum += ux[c] * fs.n0 + uy[c] * fs.n1 + uz[c] * fs.n2;
+    }
+
+    __local float lbuf[256];
+    lbuf[lid] = psum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int stride = lsz >> 1; stride > 0; stride >>= 1) {
+        if (lid < stride) lbuf[lid] += lbuf[lid + stride];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (lid == 0) {
+        int cnt = end - beg;
+        float um = (cnt > 0 ? lbuf[0] / (float)cnt : 0.0f) * us;
+        float q_cur = fq[k];
+        q_cur += alpha_q * (um * fs.A - q_cur);
+        fq[k] = q_cur;
+        if (do_avg) qacc[k] += q_cur;
+
+        float qv = q_cur / fmax(fs.Qmax, 1e-9f);
+        float p = (qv < 0.0f) ? fs.Pmax * (1.0f - fs.a * qv)
+                              : fs.Pmax * (1.0f - fs.a * qv - (1.0f - fs.a) * qv * qv);
+        float v = q_cur / fmax(fs.A, 1e-9f);
+        p += fs.kex * 0.5f * rho0 * v * v;
+        fp[k] = p;
+        float acc = p / (rho0 * fmax(fs.L, 1e-9f));
+        FD[k].zf = acc * dt / us;
+        FD[k].zs = (fs.eta > 0.0f) ? (acc * v / (fs.eta * fs.om) * dt / us / dx) : 0.0f;
+    }
+}
+
+// One workgroup per heat exchanger (nh workgroups x 256 threads): updates HX temp entirely on GPU!
+__kernel void update_hx_gpu(
+    const int nh, const float dx, const float dt, const float ml, const float rho0,
+    const int do_avg,
+    __global const int* hx_offsets,
+    __global const long* hx_cells,
+    __global const float* hxW,
+    __global const float* hxV,
+    __global const float* T,
+    __global float* hxT,
+    __global float* hxa,
+    __global float* hq,
+    __global float* hf
+) {
+    int i = get_group_id(0);
+    if (i >= nh) return;
+    int lid = get_local_id(0);
+    int lsz = get_local_size(0);
+
+    int beg = hx_offsets[i];
+    int end = hx_offsets[i + 1];
+
+    float psum = 0.0f;
+    for (int j = beg + lid; j < end; j += lsz) {
+        psum += T[hx_cells[j]];
+    }
+
+    __local float lbuf[256];
+    lbuf[lid] = psum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int stride = lsz >> 1; stride > 0; stride >>= 1) {
+        if (lid < stride) lbuf[lid] += lbuf[lid + stride];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (lid == 0) {
+        int cnt = end - beg;
+        float vc = dx * dx * dx;
+        float t_hx = (hxW[i] / hxV[i] / vc + lbuf[0]) / (float)(cnt > 0 ? cnt : 1);
+        hxT[i] = t_hx;
+        hq[i + 1] = hxV[i] / (rho0 * 1006.0f) * dt * ml;
+        hf[i + 1] = t_hx;
+        if (do_avg) hxa[i] += t_hx;
+    }
+}
+
+inline float van_leer(float a, float b, float c) {
+    float r1 = b - a;
+    float r2 = c - b;
+    float p = r1 * r2;
+    return (p > 0.0f) ? (b + p / (r1 + r2)) : b;
+}
+
+__kernel void temp_step(
+    const int nx, const int ny, const int nz,
+    const float ml, const float dt, const float al0, const int do_avg,
+    __global const uchar* fl,
+    __global const uchar* hx,
+    __global const float* qs,
+    __global const float* ux,
+    __global const float* uy,
+    __global const float* uz,
+    __global const float* nt,
+    __global const float* T,
+    __global float* T2,
+    __global const float* hq,
+    __global const float* hf,
+    __global float* A4
+) {
+    int x = get_global_id(0) + 1;
+    int y = get_global_id(1) + 1;
+    int z = get_global_id(2) + 1;
+    if (x >= nx - 1 || y >= ny - 1 || z >= nz - 1) return;
+
+    long c = id3(x, y, z, nx, ny);
+    if (fl[c]) { T2[c] = 0.0f; return; }
+
+    float tc = T[c];
+    float ntc = nt[c];
+    float sum = 0.0f;
+    long sy = (long)nx;
+    long sz = (long)nx * (long)ny;
+
+    #define DO_FACE(V, o, sg, lim) { \
+        long n_ = c + (o); \
+        if (!fl[n_]) { \
+            float tn = T[n_]; \
+            float uf = 0.5f * (V[c] + V[n_]) * (sg); \
+            float tf; \
+            if (lim) { \
+                tf = (uf > 0.0f) ? tc : tn; \
+            } else if (uf > 0.0f) { \
+                long p_ = c - (o); \
+                float tm = fl[p_] ? tc : T[p_]; \
+                tf = van_leer(tm, tc, tn); \
+            } else { \
+                long p_ = n_ + (o); \
+                float tm = fl[p_] ? tn : T[p_]; \
+                tf = van_leer(tm, tn, tc); \
+            } \
+            float al = al0 + 0.5f * (ntc + nt[n_]) * (1.0f / 0.85f); \
+            sum += uf * (tf - tc) - al * (tn - tc); \
+        } \
+    }
+
+    DO_FACE(ux,  1L,  1.0f, (x == nx - 2))
+    DO_FACE(ux, -1L, -1.0f, (x == 1))
+    DO_FACE(uy,  sy,  1.0f, (y == ny - 2))
+    DO_FACE(uy, -sy, -1.0f, (y == 1))
+    DO_FACE(uz,  sz,  1.0f, (z == nz - 2))
+    DO_FACE(uz, -sz, -1.0f, (z == 1))
+    #undef DO_FACE
+
+    uchar hi = hx[c];
+    float tn_val = tc - ml * sum + ml * dt * qs[c] + hq[hi] * (hf[hi] - tc);
+    T2[c] = tn_val;
+    if (do_avg) A4[c] += tn_val;
+}
+
+// Compact 1D shell temperature BC + local-reduced diagnostics
+__kernel void temp_bc_list(
+    const int n_bc, const int nx, const int ny, const int nz,
+    const int bc0, const int bc1, const int bc2, const int bc3, const int bc4, const int bc5,
+    const int do_diag,
+    __global const int* bc_xyz,
+    __global const uchar* fl,
+    __global const float* ux,
+    __global const float* uy,
+    __global const float* uz,
+    __global float* T,
+    __global float* A4,
+    __global float* diag_out
+) {
+    __local float b_ho[256], b_mo[256], b_mi[256];
+    int idx = get_global_id(0);
+    int lid = get_local_id(0);
+    int lsz = get_local_size(0);
+
+    float l_ho = 0.0f, l_mo = 0.0f, l_mi = 0.0f;
+    if (idx < n_bc) {
+        int x = bc_xyz[3 * idx + 0];
+        int y = bc_xyz[3 * idx + 1];
+        int z = bc_xyz[3 * idx + 2];
+        long c = id3(x, y, z, nx, ny);
+        if (fl[c] != 1) {
+            int bc[6] = {bc0, bc1, bc2, bc3, bc4, bc5};
+            int X1 = x, Y1 = y, Z1 = z;
+            if (x == 0) X1 = (bc[0] == 2) ? nx - 2 : 1;
+            if (x == nx - 1) X1 = (bc[1] == 2) ? 1 : nx - 2;
+            if (y == 0) Y1 = (bc[2] == 2) ? ny - 2 : 1;
+            if (y == ny - 1) Y1 = (bc[3] == 2) ? 1 : ny - 2;
+            if (z == 0) Z1 = (bc[4] == 2) ? nz - 2 : 1;
+            if (z == nz - 1) Z1 = (bc[5] == 2) ? 1 : nz - 2;
+            long nb = id3(X1, Y1, Z1, nx, ny);
+            int ne = (x == 0 || x == nx - 1) + (y == 0 || y == ny - 1) + (z == 0 || z == nz - 1);
+            int per = (x == 0 && bc[0] == 2) || (x == nx - 1 && bc[1] == 2)
+                   || (y == 0 && bc[2] == 2) || (y == ny - 1 && bc[3] == 2)
+                   || (z == 0 && bc[4] == 2) || (z == nz - 1 && bc[5] == 2);
+            float tval = 0.0f;
+            if (per) {
+                tval = T[nb];
+            } else {
+                float un = 0.0f;
+                if (x == 0) un -= 0.5f * (ux[c] + ux[nb]);
+                if (x == nx - 1) un += 0.5f * (ux[c] + ux[nb]);
+                if (y == 0) un -= 0.5f * (uy[c] + uy[nb]);
+                if (y == ny - 1) un += 0.5f * (uy[c] + uy[nb]);
+                if (z == 0) un -= 0.5f * (uz[c] + uz[nb]);
+                if (z == nz - 1) un += 0.5f * (uz[c] + uz[nb]);
+                tval = (un > 0.0f) ? T[nb] : 0.0f;
+                if (do_diag && ne == 1 && fl[nb] != 1) {
+                    if (un > 0.0f) { l_ho = un * T[nb]; l_mo = un; }
+                    else { l_mi = -un; }
+                }
+            }
+            T[c] = tval;
+            if (do_diag) A4[c] += tval;
+        }
+    }
+
+    if (do_diag) {
+        b_ho[lid] = l_ho; b_mo[lid] = l_mo; b_mi[lid] = l_mi;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int stride = lsz >> 1; stride > 0; stride >>= 1) {
+            if (lid < stride) {
+                b_ho[lid] += b_ho[lid + stride];
+                b_mo[lid] += b_mo[lid + stride];
+                b_mi[lid] += b_mi[lid + stride];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0 && (b_ho[0] != 0.0f || b_mo[0] != 0.0f || b_mi[0] != 0.0f)) {
+            atomic_add_f(&diag_out[0], b_ho[0]);
+            atomic_add_f(&diag_out[1], b_mo[0]);
+            atomic_add_f(&diag_out[2], b_mi[0]);
+        }
+    }
+}

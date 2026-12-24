@@ -1,0 +1,82 @@
+{
+  "id": "atx_mesh_aircooled",
+  "name": "ATX Mesh Mid-Tower / Dual-Tower Air Cooler / 350W GPU",
+  "description": "Classic front-mesh ATX airflow template (3x120mm front intake, 120mm rear + 2x120mm top exhaust, dual-tower CPU air cooler, 350W 3-fan GPU).",
+  "ambient_c": 22.0,
+  "rho": 1.19,
+  "desk_gap": 20,
+  "front_corner_radius": 0,
+  "interior": {"x": [-110, 110], "y": [-225, 225], "z": [20, 460]},
+  "openings": [
+    {"name": "front",  "axis": 1, "at": -225, "box": [-95, 95, 45, 430],  "open": 0.65, "dust_filter": true},
+    {"name": "rear",   "axis": 1, "at": 225,  "box": [-90, 28, 280, 398], "open": 0.55, "dust_filter": false},
+    {"name": "top",    "axis": 2, "at": 460,  "box": [-95, 45, -140, 190], "open": 0.62, "dust_filter": true},
+    {"name": "psuin",  "axis": 2, "at": 20,   "box": [-70, 70, 70, 210],  "open": 0.55, "dust_filter": true},
+    {"name": "psuout", "axis": 1, "at": 225,  "box": [-70, 70, 30, 102],  "open": 0.55, "dust_filter": false}
+  ],
+  "solids": [
+    {"name": "PSU Shroud",       "box": [-108, 86, -155, 223, 108, 114], "color": [62, 68, 78]},
+    {"name": "PSU Shroud Front", "box": [-108, 86, -157, -152, 22, 112], "color": [58, 64, 74]},
+    {"name": "PSU Unit",         "box": [-72, 74, 65, 222, 22, 104], "color": [46, 52, 60]},
+    {"name": "Motherboard",      "box": [82, 90, -10, 223, 115, 420], "color": [54, 62, 74]},
+    {"name": "VRM Heatsink",     "box": [48, 82, 85, 195, 388, 418], "color": [110, 122, 138]},
+    {"name": "DDR5 RAM",         "box": [34, 82, 18, 44, 275, 398], "color": [96, 112, 132]},
+    {"name": "GPU Shroud",       "box": [-72, 64, -100, 222, 165, 228], "color": [78, 86, 98]}
+  ],
+  "voids": [
+    {"name": "GPU Fan Chamber",  "box": [-58, 48, -92, 214, 162, 185]},
+    {"name": "GPU Flowthru Top", "box": [-55, 45, -88, 25, 218, 232]},
+    {"name": "GPU Glass Window", "box": [-74, -64, -88, 210, 192, 222]},
+    {"name": "GPU MB Window",    "box": [56, 66, -88, 210, 192, 222]},
+    {"name": "PSU Interior",     "box": [-68, 70, 69, 218, 25, 101]}
+  ],
+  "late_solids": [],
+  "hoses": [],
+  "porous_zones": [
+    {"name": "gpu_fins", "box": [-69, 61, -88, 210, 185, 222], "K": [3.2, 0.0, 2.0], "L": 0.062, "D": [110.0, 20000.0, 110.0], "hx": {"id": "gpu", "watts": 350, "ua": 95}, "color": [126, 134, 146]},
+    {"name": "cpu_tower", "box": [-68, 68, 60, 178, 270, 396], "K": [20000.0, 3.2, 20000.0], "L": 0.118, "D": [20000.0, 140.0, 20000.0], "hx": {"id": "cpu", "watts": 150, "ua": 78}, "color": [140, 148, 160]}
+  ],
+  "heat_sources": [
+    {"id": "board", "watts": 35, "box": [60, 82, -10, 222, 118, 420]},
+    {"id": "psu",   "watts": 40, "box": [-68, 70, 69, 218, 52, 100]}
+  ],
+  "fans": [
+    {"id": "front_hi", "name": "前面上 120mm", "group": "front", "axis": 1, "dir": 1, "center": [-15, -208, 375], "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 115.0, "pmax": 32.0, "rpm0": 1800, "rpm": 1200, "noise_db": 23.0, "sgn": -1, "reversible": true},
+    {"id": "front_mi", "name": "前面中 120mm", "group": "front", "axis": 1, "dir": 1, "center": [-15, -208, 250], "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 115.0, "pmax": 32.0, "rpm0": 1800, "rpm": 1200, "noise_db": 23.0, "sgn": -1, "reversible": true},
+    {"id": "front_lo", "name": "前面下 120mm", "group": "front", "axis": 1, "dir": 1, "center": [-15, -208, 125], "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 115.0, "pmax": 32.0, "rpm0": 1800, "rpm": 1200, "noise_db": 23.0, "sgn": -1, "reversible": true},
+    {"id": "rear",     "name": "背面 120mm",   "group": "rear",  "axis": 1, "dir": 1, "center": [-31, 208, 338],  "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 115.0, "pmax": 32.0, "rpm0": 1800, "rpm": 1300, "noise_db": 23.0, "sgn": -1, "reversible": true},
+    {"id": "top_f",    "name": "上面前 120mm", "group": "top_f", "axis": 2, "dir": 1, "center": [-25, -45, 444],  "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 107.0, "pmax": 30.0, "rpm0": 1800, "rpm": 1000, "noise_db": 22.5, "sgn": -1, "reversible": true},
+    {"id": "top_r",    "name": "上面後 120mm", "group": "top_r", "axis": 2, "dir": 1, "center": [-25, 95, 444],   "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 107.0, "pmax": 30.0, "rpm0": 1800, "rpm": 1100, "noise_db": 22.5, "sgn": -1, "reversible": true},
+    {"id": "cpu_fan",  "name": "CPU空冷ファン", "group": "cpu_fan", "axis": 1, "dir": 1, "center": [-5, 46, 333], "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 120.0, "pmax": 38.0, "rpm0": 1850, "rpm": 1350, "noise_db": 24.0, "sgn": -1, "reversible": false},
+    {"id": "gpu0",     "name": "GPUファン前",  "group": "gpu",   "axis": 2, "dir": 1, "center": [-4, -42, 173],   "size": 100, "bore": 95,  "hub": 36, "thick": 17, "qmax": 58.0,  "pmax": 22.0, "rpm0": 1800, "rpm": 1500, "noise_db": 27.0, "sgn": -1, "reversible": false, "exclude_from_case_noise": true, "clear_through": 8},
+    {"id": "gpu1",     "name": "GPUファン中",  "group": "gpu",   "axis": 2, "dir": 1, "center": [-4, 60, 173],    "size": 100, "bore": 95,  "hub": 36, "thick": 17, "qmax": 58.0,  "pmax": 22.0, "rpm0": 1800, "rpm": 1500, "noise_db": 27.0, "sgn": 1,  "reversible": false, "exclude_from_case_noise": true, "clear_through": 8},
+    {"id": "gpu2",     "name": "GPUファン後",  "group": "gpu",   "axis": 2, "dir": 1, "center": [-4, 162, 173],   "size": 100, "bore": 95,  "hub": 36, "thick": 17, "qmax": 58.0,  "pmax": 22.0, "rpm0": 1800, "rpm": 1500, "noise_db": 27.0, "sgn": -1, "reversible": false, "exclude_from_case_noise": true, "clear_through": 8}
+  ],
+  "probes": {
+    "rad_in": [-65, 65, 25, 45, 270, 396],
+    "gpu_in": [-58, 48, -90, 210, 148, 164],
+    "vrm":    [25, 50, 85, 200, 370, 420],
+    "mem":    [25, 80, 10, 50, 275, 398],
+    "pch":    [50, 82, 0, 180, 130, 265]
+  },
+  "labels": [
+    ["CPU空冷タワー", -5, 118, 335],
+    ["GPU (350W)", -50, 60, 198],
+    ["前面 3連吸気", -15, -208, 250],
+    ["背面排気", -31, 208, 338],
+    ["VRM", 55, 145, 405],
+    ["電源(PSU)", 0, 145, 65]
+  ],
+  "baffle_modules": {
+    "gpu_glass_skirt": {
+      "label": "GPUガラス側スカート",
+      "desc": "GPUガラス側の熱風逆流を遮断して吸気温度を低減",
+      "primitives": [{"name": "gpu_glass_skirt", "type": "box", "box": [-109, -73, -95, 222, 184, 188]}]
+    },
+    "front_gpu_scoop": {
+      "label": "前面下ファン→GPU直結ガイド",
+      "desc": "前面下ファンの冷気を電源カバー上〜GPU下へ集中誘導",
+      "primitives": [{"name": "front_gpu_scoop", "type": "poly_extrude_x", "pts_yz": [[-192, 116], [-130, 132], [-75, 152]], "x_range": [-90, 70], "thick": 3.0}]
+    }
+  }
+}

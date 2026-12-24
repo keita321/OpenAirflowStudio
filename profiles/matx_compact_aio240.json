@@ -1,0 +1,74 @@
+{
+  "id": "matx_compact_aio240",
+  "name": "Compact mATX Mesh / 240mm AIO / 300W GPU",
+  "description": "High-density compact mATX template with 2x140mm front intake, 240mm top AIO, 120mm rear exhaust, and 300W GPU.",
+  "ambient_c": 22.0,
+  "rho": 1.19,
+  "desk_gap": 18,
+  "front_corner_radius": 0,
+  "interior": {"x": [-102, 102], "y": [-195, 195], "z": [18, 395]},
+  "openings": [
+    {"name": "front",  "axis": 1, "at": -195, "box": [-85, 85, 45, 365],  "open": 0.65, "dust_filter": true},
+    {"name": "rear",   "axis": 1, "at": 195,  "box": [-84, 34, 225, 345], "open": 0.55, "dust_filter": false},
+    {"name": "top",    "axis": 2, "at": 395,  "box": [-88, 36, -135, 155], "open": 0.62, "dust_filter": false},
+    {"name": "bottom", "axis": 2, "at": 18,   "box": [-70, 70, -140, 170], "open": 0.55, "dust_filter": true}
+  ],
+  "solids": [
+    {"name": "PSU Shroud",     "box": [-100, 80, -120, 193, 98, 104], "color": [62, 68, 78]},
+    {"name": "PSU Unit",       "box": [-70, 72, 45, 192, 20, 96], "color": [46, 52, 60]},
+    {"name": "Motherboard",    "box": [78, 86, -25, 193, 106, 352], "color": [54, 62, 74]},
+    {"name": "VRM Heatsink",   "box": [46, 78, 70, 165, 322, 350], "color": [110, 122, 138]},
+    {"name": "AIO Pump",       "box": [8, 78, 55, 120, 238, 305], "color": [84, 96, 112]},
+    {"name": "GPU Shroud",     "box": [-68, 60, -90, 192, 146, 206], "color": [78, 86, 98]},
+    {"name": "240mm Radiator", "box": [-88, 34, -125, 145, 362, 392], "color": [66, 74, 86]}
+  ],
+  "voids": [
+    {"name": "GPU Fan Chamber",  "box": [-55, 45, -82, 184, 143, 165]},
+    {"name": "GPU Flowthru Top", "box": [-50, 40, -78, 15, 196, 210]},
+    {"name": "GPU Glass Window", "box": [-70, -60, -78, 180, 172, 200]},
+    {"name": "GPU MB Window",    "box": [52, 62, -78, 180, 172, 200]}
+  ],
+  "late_solids": [],
+  "hoses": [
+    {"radius": 5.8, "pts": [[-50,-115,360],[-45,-60,295],[-20,10,262],[18,55,270]]},
+    {"radius": 5.8, "pts": [[5,-115,360],[2,-60,288],[5,15,256],[22,70,262]]}
+  ],
+  "porous_zones": [
+    {"name": "gpu_fins", "box": [-65, 57, -78, 180, 165, 200], "K": [3.2, 0.0, 2.0], "L": 0.06, "D": [110.0, 20000.0, 110.0], "hx": {"id": "gpu", "watts": 300, "ua": 85}, "color": [126, 134, 146]},
+    {"name": "rad_core", "box": [-84, 30, -115, 135, 362, 392], "K": [0.0, 0.0, 2.69], "L": 0.03, "D": [20000.0, 20000.0, 170.9], "hx": {"id": "cpu", "watts": 120, "ua": 52}, "color": [92, 102, 116]}
+  ],
+  "heat_sources": [
+    {"id": "board", "watts": 30, "box": [56, 78, -25, 192, 108, 352]}
+  ],
+  "fans": [
+    {"id": "front_hi", "name": "前面上 140mm", "group": "front", "axis": 1, "dir": 1, "center": [-12, -178, 285], "size": 140, "bore": 134, "hub": 50, "thick": 25, "qmax": 150.0, "pmax": 40.0, "rpm0": 2000, "rpm": 1000, "noise_db": 26.0, "sgn": -1, "reversible": true},
+    {"id": "front_lo", "name": "前面下 140mm", "group": "front", "axis": 1, "dir": 1, "center": [-12, -178, 135], "size": 140, "bore": 134, "hub": 50, "thick": 25, "qmax": 150.0, "pmax": 40.0, "rpm0": 2000, "rpm": 1000, "noise_db": 26.0, "sgn": -1, "reversible": true},
+    {"id": "top0",     "name": "上面前 120mm", "group": "top",   "axis": 2, "dir": 1, "center": [-27, -50, 349],  "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 107.0, "pmax": 30.8, "rpm0": 1800, "rpm": 1300, "noise_db": 22.5, "sgn": -1, "reversible": true},
+    {"id": "top1",     "name": "上面後 120mm", "group": "top",   "axis": 2, "dir": 1, "center": [-27, 72, 349],   "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 107.0, "pmax": 30.8, "rpm0": 1800, "rpm": 1300, "noise_db": 22.5, "sgn": -1, "reversible": true},
+    {"id": "rear",     "name": "背面 120mm",   "group": "rear",  "axis": 1, "dir": 1, "center": [-25, 178, 285],  "size": 120, "bore": 114, "hub": 43, "thick": 25, "qmax": 107.0, "pmax": 30.8, "rpm0": 1800, "rpm": 1350, "noise_db": 22.6, "sgn": -1, "reversible": true},
+    {"id": "gpu0",     "name": "GPUファン前",  "group": "gpu",   "axis": 2, "dir": 1, "center": [-4, -20, 155],   "size": 100, "bore": 95,  "hub": 36, "thick": 17, "qmax": 58.0,  "pmax": 22.0, "rpm0": 1800, "rpm": 1450, "noise_db": 27.0, "sgn": -1, "reversible": false, "exclude_from_case_noise": true, "clear_through": 8},
+    {"id": "gpu1",     "name": "GPUファン後",  "group": "gpu",   "axis": 2, "dir": 1, "center": [-4, 110, 155],   "size": 100, "bore": 95,  "hub": 36, "thick": 17, "qmax": 58.0,  "pmax": 22.0, "rpm0": 1800, "rpm": 1450, "noise_db": 27.0, "sgn": 1,  "reversible": false, "exclude_from_case_noise": true, "clear_through": 8}
+  ],
+  "probes": {
+    "rad_in": [-84, 30, -115, 135, 326, 338],
+    "gpu_in": [-55, 45, -80, 180, 130, 145],
+    "vrm":    [25, 48, 70, 170, 310, 350],
+    "mem":    [25, 76, 5, 45, 220, 330],
+    "pch":    [48, 78, 0, 160, 115, 230]
+  },
+  "labels": [
+    ["240mmラジエーター", -27, -20, 376],
+    ["GPU (300W)", -48, 50, 178],
+    ["前面 140mm×2", -12, -178, 210],
+    ["背面排気", -25, 178, 285]
+  ],
+  "baffle_modules": {
+    "rear_canopy": {
+      "label": "GPU→背面排気ダクト",
+      "desc": "コンパクト筐体でこもりやすいGPU排熱を背面ファンへ集中誘導",
+      "primitives": [
+        {"name": "rear_canopy", "type": "poly_extrude_x", "pts_yz": [[10, 225], [95, 275], [165, 332]], "x_range": [-98, 25], "thick": 2.8}
+      ]
+    }
+  }
+}

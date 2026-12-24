@@ -1,0 +1,452 @@
+// Zero-Sync Ultra-Fast RTX 5090 OpenCL Thermal-Fluid LBM Solver
+#define CL_TARGET_OPENCL_VERSION 120
+#include <CL/cl.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+#include <string>
+#include <fstream>
+#include <chrono>
+#include <algorithm>
+
+struct ZoneCPU { float C[3], D[3]; cl_int fan, pad; };
+struct FanCPU  { double Qmax, Pmax, a, kex, A, L, om, eta, c[3], n[3]; int sgn, pad; };
+
+struct FanSpecCL {
+    float Qmax, Pmax, a, kex;
+    float A, L, om, eta;
+    float c0, c1, c2, pad0;
+    float n0, n1, n2, pad1;
+    cl_int sgn, fcnt, pad2, pad3;
+};
+struct FanDynCL {
+    float c0, c1, c2, pad0;
+    float n0, n1, n2, pad1;
+    float zf, zs;
+    cl_int sgn, pad2;
+};
+
+static void cl_chk(cl_int err, const char* msg) {
+    if (err != CL_SUCCESS) {
+        fprintf(stderr, "OpenCL error %d at %s\n", (int)err, msg);
+        exit(1);
+    }
+}
+static void rd(void* p, size_t s, FILE* h) {
+    if (fread(p, 1, s, h) != s) { fprintf(stderr, "short read\n"); exit(1); }
+}
+static size_t rnd_up(size_t n, size_t m) { return ((n + m - 1) / m) * m; }
+
+int main(int ac, char** av) {
+    if (ac < 5) {
+        fprintf(stderr, "Usage: pc_cfd_gpu case.bin out.bin steps avgstart [ini.bin|-]\n");
+        return 1;
+    }
+    const char* case_fn = av[1];
+    const char* out_fn  = av[2];
+    long steps = atol(av[3]);
+    long as    = atol(av[4]);
+    const char* ini_fn  = (ac > 5 && av[5][0] != '-') ? av[5] : nullptr;
+
+    FILE* h = fopen(case_fn, "rb");
+    if (!h) { fprintf(stderr, "cannot open %s\n", case_fn); return 1; }
+    int hd[16]; double hr[16];
+    rd(hd, sizeof(hd), h); rd(hr, sizeof(hr), h);
+    cl_int nx = hd[0], ny = hd[1], nz = hd[2], nf = hd[3];
+    cl_int bc[6]; for (int i = 0; i < 6; i++) bc[i] = hd[4 + i];
+    cl_int msub = hd[10], sponge = hd[11], nh = hd[12];
+    double dx = hr[0], us = hr[1], nu = hr[2], Cs = hr[3], gb = hr[4], rho0 = hr[5];
+    double uin[3] = {hr[6], hr[7], hr[8]};
+    int heat_on = (hr[9] > 0.0 && gb >= 0.0) ? 1 : 0;
+
+    double dt = dx / us;
+    cl_long N = (cl_long)nx * ny * nz;
+    cl_long P = (N + 63LL) & ~63LL;
+    double nul = nu * dt / (dx * dx);
+    double tau0 = 3.0 * nul + 0.5;
+
+    std::vector<ZoneCPU> Z(256);
+    std::vector<FanCPU> F(32);
+    std::vector<uint8_t> fl(N), zn(N), hx(N, 0);
+    std::vector<float> qs(N);
+    double hxW_d[8] = {0}, hxV_d[8] = {0};
+
+    rd(Z.data(), sizeof(ZoneCPU) * 256, h);
+    rd(F.data(), sizeof(FanCPU) * 32, h);
+    rd(fl.data(), N, h);
+    rd(zn.data(), N, h);
+    rd(qs.data(), N * sizeof(float), h);
+    if (nh > 0) {
+        rd(hx.data(), N, h);
+        rd(hxW_d, sizeof(hxW_d), h);
+        rd(hxV_d, sizeof(hxV_d), h);
+    }
+    fclose(h);
+
+    // Build compact cell lists for fans, heat exchangers, and outer shell BCs!
+    std::vector<std::vector<cl_long>> fan_lists(std::max(1, (int)nf));
+    std::vector<std::vector<cl_long>> hx_lists(std::max(1, (int)nh));
+    for (cl_long c = 0; c < N; c++) {
+        if (!fl[c] && zn[c] && Z[zn[c]].fan >= 0) fan_lists[Z[zn[c]].fan].push_back(c);
+        if (hx[c] > 0) hx_lists[hx[c] - 1].push_back(c);
+    }
+    std::vector<cl_int> fan_offsets(33, 0);
+    std::vector<cl_long> fan_cells;
+    for (int k = 0; k < nf; k++) {
+        fan_offsets[k] = (cl_int)fan_cells.size();
+        fan_cells.insert(fan_cells.end(), fan_lists[k].begin(), fan_lists[k].end());
+    }
+    fan_offsets[nf] = (cl_int)fan_cells.size();
+    if (fan_cells.empty()) fan_cells.push_back(0);
+
+    std::vector<cl_int> hx_offsets(9, 0);
+    std::vector<cl_long> hx_cells;
+    for (int i = 0; i < nh; i++) {
+        hx_offsets[i] = (cl_int)hx_cells.size();
+        hx_cells.insert(hx_cells.end(), hx_lists[i].begin(), hx_lists[i].end());
+    }
+    hx_offsets[nh] = (cl_int)hx_cells.size();
+    if (hx_cells.empty()) hx_cells.push_back(0);
+
+    std::vector<cl_int> bc_xyz;
+    for (int z = 0; z < nz; z++) {
+        for (int y = 0; y < ny; y++) {
+            bool edge = (z == 0 || z == nz - 1 || y == 0 || y == ny - 1);
+            for (int x = 0; x < nx; x += (edge ? 1 : (nx - 1))) {
+                cl_long c = (cl_long)x + (cl_long)nx * ((cl_long)y + (cl_long)ny * (cl_long)z);
+                if (fl[c] != 1) {
+                    bc_xyz.push_back(x); bc_xyz.push_back(y); bc_xyz.push_back(z);
+                }
+            }
+        }
+    }
+    cl_int n_bc = (cl_int)(bc_xyz.size() / 3);
+
+    // Initial conditions
+    std::vector<float> h_ux(N, 0.f), h_uy(N, 0.f), h_uz(N, 0.f), h_T(N, 0.f);
+    double fq_d[32] = {0};
+    for (int k = 0; k < nf; k++) fq_d[k] = fmin(F[k].Qmax * 0.6, 1.5 * F[k].A);
+    cl_int has_ini = 0;
+    if (ini_fn) {
+        FILE* g = fopen(ini_fn, "rb");
+        if (g) {
+            rd(h_ux.data(), N * 4, g); rd(h_uy.data(), N * 4, g); rd(h_uz.data(), N * 4, g);
+            rd(h_T.data(), N * 4, g); rd(fq_d, sizeof(fq_d), g);
+            fclose(g);
+            has_ini = 1;
+        }
+    }
+
+    std::vector<FanSpecCL> h_FS(32);
+    std::vector<FanDynCL>  h_FD(32);
+    float h_fq[32] = {0}, h_fp[32] = {0}, h_qacc[32] = {0};
+    for (int k = 0; k < nf; k++) {
+        h_FS[k] = {(float)F[k].Qmax, (float)F[k].Pmax, (float)F[k].a, (float)F[k].kex,
+                   (float)F[k].A, (float)F[k].L, (float)F[k].om, (float)F[k].eta,
+                   (float)F[k].c[0], (float)F[k].c[1], (float)F[k].c[2], 0.f,
+                   (float)F[k].n[0], (float)F[k].n[1], (float)F[k].n[2], 0.f,
+                   F[k].sgn, (cl_int)fan_lists[k].size(), 0, 0};
+        h_fq[k] = (float)fq_d[k];
+        double qv = fq_d[k] / F[k].Qmax;
+        double p = (qv < 0.0) ? F[k].Pmax * (1.0 - F[k].a * qv)
+                              : F[k].Pmax * (1.0 - F[k].a * qv - (1.0 - F[k].a) * qv * qv);
+        double v = fq_d[k] / F[k].A;
+        p += F[k].kex * 0.5 * rho0 * v * v;
+        double acc = p / rho0 / F[k].L;
+        h_fp[k] = (float)p;
+        h_FD[k] = {(float)F[k].c[0], (float)F[k].c[1], (float)F[k].c[2], 0.f,
+                   (float)F[k].n[0], (float)F[k].n[1], (float)F[k].n[2], 0.f,
+                   (float)(acc * dt / us),
+                   (float)(F[k].eta > 0.0 ? acc * v / (F[k].eta * F[k].om) * dt / us / dx : 0.0),
+                   F[k].sgn, 0};
+    }
+    float hxW_f[8] = {0}, hxV_f[8] = {0}, h_hxT[8] = {0}, h_hxa[8] = {0};
+    float h_hq[16] = {0}, h_hf[16] = {0};
+    for (int i = 0; i < nh; i++) { hxW_f[i] = (float)hxW_d[i]; hxV_f[i] = (float)hxV_d[i]; }
+
+    // OpenCL setup (prefer NVIDIA)
+    cl_uint nplat = 0;
+    cl_chk(clGetPlatformIDs(0, nullptr, &nplat), "clGetPlatformIDs");
+    std::vector<cl_platform_id> plats(nplat);
+    cl_chk(clGetPlatformIDs(nplat, plats.data(), nullptr), "clGetPlatformIDs2");
+    cl_device_id dev = nullptr;
+    for (auto pl : plats) {
+        char pname[256] = {0};
+        clGetPlatformInfo(pl, CL_PLATFORM_NAME, 256, pname, nullptr);
+        cl_uint nd = 0;
+        if (clGetDeviceIDs(pl, CL_DEVICE_TYPE_GPU, 0, nullptr, &nd) == CL_SUCCESS && nd > 0) {
+            std::vector<cl_device_id> ds(nd);
+            clGetDeviceIDs(pl, CL_DEVICE_TYPE_GPU, nd, ds.data(), nullptr);
+            if (strstr(pname, "NVIDIA") || strstr(pname, "CUDA")) { dev = ds[0]; break; }
+            if (!dev) dev = ds[0];
+        }
+    }
+    if (!dev) { fprintf(stderr, "No GPU found\n"); return 1; }
+    char dname[256] = {0};
+    clGetDeviceInfo(dev, CL_DEVICE_NAME, 256, dname, nullptr);
+
+    cl_int err = 0;
+    cl_context ctx = clCreateContext(nullptr, 1, &dev, nullptr, nullptr, &err); cl_chk(err, "ctx");
+    cl_command_queue q = clCreateCommandQueue(ctx, dev, 0, &err); cl_chk(err, "queue");
+
+    std::string exe_path = av[0];
+    size_t pos = exe_path.find_last_of("/\\");
+    std::string kpath = (pos == std::string::npos ? "" : exe_path.substr(0, pos + 1)) + "lbm_kernel.cl";
+    std::ifstream kf(kpath);
+    std::string ksrc((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
+    const char* kptr = ksrc.c_str(); size_t klen = ksrc.size();
+    cl_program prog = clCreateProgramWithSource(ctx, 1, &kptr, &klen, &err); cl_chk(err, "prog");
+    err = clBuildProgram(prog, 1, &dev, "-cl-fast-relaxed-math -cl-mad-enable", nullptr, nullptr);
+    if (err != CL_SUCCESS) {
+        size_t lsz = 0; clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &lsz);
+        std::string log(lsz, '\0'); clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, lsz, &log[0], nullptr);
+        fprintf(stderr, "Build failed:\n%s\n", log.c_str());
+        return 1;
+    }
+
+    cl_kernel k_init = clCreateKernel(prog, "init_fields", &err);     cl_chk(err, "k_init");
+    cl_kernel k_lbm  = clCreateKernel(prog, "lbm_step", &err);        cl_chk(err, "k_lbm");
+    cl_kernel k_bc   = clCreateKernel(prog, "lbm_bc_list", &err);     cl_chk(err, "k_bc");
+    cl_kernel k_fan  = clCreateKernel(prog, "update_fans_gpu", &err); cl_chk(err, "k_fan");
+    cl_kernel k_hx   = clCreateKernel(prog, "update_hx_gpu", &err);   cl_chk(err, "k_hx");
+    cl_kernel k_tmp  = clCreateKernel(prog, "temp_step", &err);       cl_chk(err, "k_tmp");
+    cl_kernel k_tbc  = clCreateKernel(prog, "temp_bc_list", &err);    cl_chk(err, "k_tbc");
+
+    auto mkbuf = [&](size_t sz, cl_mem_flags flags, void* ptr = nullptr) {
+        cl_mem m = clCreateBuffer(ctx, flags, sz, ptr, &err); cl_chk(err, "mkbuf"); return m;
+    };
+    cl_mem d_f[2] = { mkbuf(sizeof(float) * 19 * P, CL_MEM_READ_WRITE), mkbuf(sizeof(float) * 19 * P, CL_MEM_READ_WRITE) };
+    cl_mem d_fl = mkbuf(N, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, fl.data());
+    cl_mem d_zn = mkbuf(N, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, zn.data());
+    cl_mem d_hx = mkbuf(N, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, hx.data());
+    cl_mem d_qs = mkbuf(N * 4, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, qs.data());
+    cl_mem d_lm = mkbuf(N * 4, CL_MEM_READ_WRITE);
+    cl_mem d_ux = mkbuf(N * 4, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_ux.data());
+    cl_mem d_uy = mkbuf(N * 4, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_uy.data());
+    cl_mem d_uz = mkbuf(N * 4, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_uz.data());
+    cl_mem d_rh = mkbuf(N * 4, CL_MEM_READ_WRITE);
+    cl_mem d_nt = mkbuf(N * 4, CL_MEM_READ_WRITE);
+    cl_mem d_T[2] = { mkbuf(N * 4, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_T.data()), mkbuf(N * 4, CL_MEM_READ_WRITE) };
+
+    std::vector<float> zeros(N, 0.0f);
+    cl_mem d_A[6];
+    for (int i = 0; i < 6; i++) d_A[i] = mkbuf(N * 4, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, zeros.data());
+
+    cl_mem d_Z     = mkbuf(sizeof(ZoneCPU) * 256, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, Z.data());
+    cl_mem d_FS    = mkbuf(sizeof(FanSpecCL) * 32, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, h_FS.data());
+    cl_mem d_FD    = mkbuf(sizeof(FanDynCL) * 32, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_FD.data());
+    cl_mem d_fq    = mkbuf(sizeof(float) * 32, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_fq);
+    cl_mem d_fp    = mkbuf(sizeof(float) * 32, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_fp);
+    cl_mem d_qacc  = mkbuf(sizeof(float) * 32, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_qacc);
+    cl_mem d_foff  = mkbuf(sizeof(cl_int) * 33, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, fan_offsets.data());
+    cl_mem d_fcel  = mkbuf(sizeof(cl_long) * fan_cells.size(), CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, fan_cells.data());
+    cl_mem d_hoff  = mkbuf(sizeof(cl_int) * 9, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, hx_offsets.data());
+    cl_mem d_hcel  = mkbuf(sizeof(cl_long) * hx_cells.size(), CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, hx_cells.data());
+    cl_mem d_hxW   = mkbuf(sizeof(float) * 8, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, hxW_f);
+    cl_mem d_hxV   = mkbuf(sizeof(float) * 8, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, hxV_f);
+    cl_mem d_hxT   = mkbuf(sizeof(float) * 8, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_hxT);
+    cl_mem d_hxa   = mkbuf(sizeof(float) * 8, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_hxa);
+    cl_mem d_hq    = mkbuf(sizeof(float) * 16, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_hq);
+    cl_mem d_hf    = mkbuf(sizeof(float) * 16, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, h_hf);
+    cl_mem d_bcxyz = mkbuf(sizeof(cl_int) * bc_xyz.size(), CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, bc_xyz.data());
+    float z4[4] = {0};
+    cl_mem d_diag  = mkbuf(sizeof(float) * 4, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, z4);
+
+    // Init fields
+    clSetKernelArg(k_init, 0, 4, &nx); clSetKernelArg(k_init, 1, 4, &ny); clSetKernelArg(k_init, 2, 4, &nz);
+    clSetKernelArg(k_init, 3, 8, &P);  clSetKernelArg(k_init, 4, sizeof(cl_mem), &d_fl);
+    clSetKernelArg(k_init, 5, sizeof(cl_mem), &d_lm); clSetKernelArg(k_init, 6, sizeof(cl_mem), &d_f[0]);
+    clSetKernelArg(k_init, 7, sizeof(cl_mem), &d_f[1]); clSetKernelArg(k_init, 8, sizeof(cl_mem), &d_ux);
+    clSetKernelArg(k_init, 9, sizeof(cl_mem), &d_uy); clSetKernelArg(k_init, 10, sizeof(cl_mem), &d_uz);
+    clSetKernelArg(k_init, 11, sizeof(cl_mem), &d_rh); clSetKernelArg(k_init, 12, sizeof(cl_mem), &d_nt);
+    clSetKernelArg(k_init, 13, 4, &has_ini);
+    size_t g_all[3] = {rnd_up(nx, 8), rnd_up(ny, 8), rnd_up(nz, 4)}, l_all[3] = {8, 8, 4};
+    cl_chk(clEnqueueNDRangeKernel(q, k_init, 3, nullptr, g_all, l_all, 0, nullptr, nullptr), "init");
+    clFinish(q);
+
+    // Static args
+    float t0f = (float)tau0, cs18 = (float)(18.0 * sqrt(2.0) * Cs * Cs), gbl = (float)(gb * dt / us);
+    float uin0 = (float)(uin[0] / us), uin1 = (float)(uin[1] / us), uin2 = (float)(uin[2] / us);
+    float usf = (float)us, dtf = (float)dt, dxf = (float)dx, rhof = (float)rho0;
+    float ml = (float)msub, al0 = (float)(nul / 0.71);
+    float alpha_q = (float)(1.0 - pow(0.98, (double)msub));
+
+    clSetKernelArg(k_lbm, 0, 4, &nx); clSetKernelArg(k_lbm, 1, 4, &ny); clSetKernelArg(k_lbm, 2, 4, &nz);
+    clSetKernelArg(k_lbm, 3, 8, &P);  clSetKernelArg(k_lbm, 4, 4, &t0f); clSetKernelArg(k_lbm, 5, 4, &cs18);
+    clSetKernelArg(k_lbm, 6, 4, &gbl); clSetKernelArg(k_lbm, 7, 4, &sponge);
+    for (int i = 0; i < 6; i++) clSetKernelArg(k_lbm, 8 + i, 4, &bc[i]);
+    clSetKernelArg(k_lbm, 18, sizeof(cl_mem), &d_fl); clSetKernelArg(k_lbm, 19, sizeof(cl_mem), &d_zn);
+    clSetKernelArg(k_lbm, 20, sizeof(cl_mem), &d_lm);
+    clSetKernelArg(k_lbm, 22, sizeof(cl_mem), &d_Z);  clSetKernelArg(k_lbm, 23, sizeof(cl_mem), &d_FD);
+    clSetKernelArg(k_lbm, 24, sizeof(cl_mem), &d_ux); clSetKernelArg(k_lbm, 25, sizeof(cl_mem), &d_uy);
+    clSetKernelArg(k_lbm, 26, sizeof(cl_mem), &d_uz); clSetKernelArg(k_lbm, 27, sizeof(cl_mem), &d_rh);
+    clSetKernelArg(k_lbm, 28, sizeof(cl_mem), &d_nt);
+    clSetKernelArg(k_lbm, 29, sizeof(cl_mem), &d_A[0]); clSetKernelArg(k_lbm, 30, sizeof(cl_mem), &d_A[1]);
+    clSetKernelArg(k_lbm, 31, sizeof(cl_mem), &d_A[2]); clSetKernelArg(k_lbm, 32, sizeof(cl_mem), &d_A[3]);
+    clSetKernelArg(k_lbm, 33, sizeof(cl_mem), &d_A[5]);
+
+    clSetKernelArg(k_bc, 0, 4, &n_bc); clSetKernelArg(k_bc, 1, 4, &nx); clSetKernelArg(k_bc, 2, 4, &ny);
+    clSetKernelArg(k_bc, 3, 4, &nz); clSetKernelArg(k_bc, 4, 8, &P);
+    for (int i = 0; i < 6; i++) clSetKernelArg(k_bc, 5 + i, 4, &bc[i]);
+    clSetKernelArg(k_bc, 11, 4, &uin0); clSetKernelArg(k_bc, 12, 4, &uin1); clSetKernelArg(k_bc, 13, 4, &uin2);
+    clSetKernelArg(k_bc, 15, sizeof(cl_mem), &d_bcxyz);
+    clSetKernelArg(k_bc, 17, sizeof(cl_mem), &d_fl);
+    clSetKernelArg(k_bc, 18, sizeof(cl_mem), &d_ux); clSetKernelArg(k_bc, 19, sizeof(cl_mem), &d_uy);
+    clSetKernelArg(k_bc, 20, sizeof(cl_mem), &d_uz); clSetKernelArg(k_bc, 21, sizeof(cl_mem), &d_rh);
+    clSetKernelArg(k_bc, 22, sizeof(cl_mem), &d_nt);
+
+    clSetKernelArg(k_fan, 0, 4, &nf); clSetKernelArg(k_fan, 1, 4, &usf); clSetKernelArg(k_fan, 2, 4, &dtf);
+    clSetKernelArg(k_fan, 3, 4, &dxf); clSetKernelArg(k_fan, 4, 4, &rhof); clSetKernelArg(k_fan, 5, 4, &alpha_q);
+    clSetKernelArg(k_fan, 7, sizeof(cl_mem), &d_foff); clSetKernelArg(k_fan, 8, sizeof(cl_mem), &d_fcel);
+    clSetKernelArg(k_fan, 9, sizeof(cl_mem), &d_FS);
+    clSetKernelArg(k_fan, 10, sizeof(cl_mem), &d_ux); clSetKernelArg(k_fan, 11, sizeof(cl_mem), &d_uy);
+    clSetKernelArg(k_fan, 12, sizeof(cl_mem), &d_uz);
+    clSetKernelArg(k_fan, 13, sizeof(cl_mem), &d_fq); clSetKernelArg(k_fan, 14, sizeof(cl_mem), &d_fp);
+    clSetKernelArg(k_fan, 15, sizeof(cl_mem), &d_qacc); clSetKernelArg(k_fan, 16, sizeof(cl_mem), &d_FD);
+
+    clSetKernelArg(k_hx, 0, 4, &nh); clSetKernelArg(k_hx, 1, 4, &dxf); clSetKernelArg(k_hx, 2, 4, &dtf);
+    clSetKernelArg(k_hx, 3, 4, &ml); clSetKernelArg(k_hx, 4, 4, &rhof);
+    clSetKernelArg(k_hx, 6, sizeof(cl_mem), &d_hoff); clSetKernelArg(k_hx, 7, sizeof(cl_mem), &d_hcel);
+    clSetKernelArg(k_hx, 8, sizeof(cl_mem), &d_hxW); clSetKernelArg(k_hx, 9, sizeof(cl_mem), &d_hxV);
+    clSetKernelArg(k_hx, 11, sizeof(cl_mem), &d_hxT); clSetKernelArg(k_hx, 12, sizeof(cl_mem), &d_hxa);
+    clSetKernelArg(k_hx, 13, sizeof(cl_mem), &d_hq); clSetKernelArg(k_hx, 14, sizeof(cl_mem), &d_hf);
+
+    clSetKernelArg(k_tmp, 0, 4, &nx); clSetKernelArg(k_tmp, 1, 4, &ny); clSetKernelArg(k_tmp, 2, 4, &nz);
+    clSetKernelArg(k_tmp, 3, 4, &ml); clSetKernelArg(k_tmp, 4, 4, &dtf); clSetKernelArg(k_tmp, 5, 4, &al0);
+    clSetKernelArg(k_tmp, 7, sizeof(cl_mem), &d_fl); clSetKernelArg(k_tmp, 8, sizeof(cl_mem), &d_hx);
+    clSetKernelArg(k_tmp, 9, sizeof(cl_mem), &d_qs);
+    clSetKernelArg(k_tmp, 10, sizeof(cl_mem), &d_ux); clSetKernelArg(k_tmp, 11, sizeof(cl_mem), &d_uy);
+    clSetKernelArg(k_tmp, 12, sizeof(cl_mem), &d_uz); clSetKernelArg(k_tmp, 13, sizeof(cl_mem), &d_nt);
+    clSetKernelArg(k_tmp, 16, sizeof(cl_mem), &d_hq); clSetKernelArg(k_tmp, 17, sizeof(cl_mem), &d_hf);
+    clSetKernelArg(k_tmp, 18, sizeof(cl_mem), &d_A[4]);
+
+    clSetKernelArg(k_tbc, 0, 4, &n_bc); clSetKernelArg(k_tbc, 1, 4, &nx); clSetKernelArg(k_tbc, 2, 4, &ny);
+    clSetKernelArg(k_tbc, 3, 4, &nz);
+    for (int i = 0; i < 6; i++) clSetKernelArg(k_tbc, 4 + i, 4, &bc[i]);
+    clSetKernelArg(k_tbc, 11, sizeof(cl_mem), &d_bcxyz);
+    clSetKernelArg(k_tbc, 12, sizeof(cl_mem), &d_fl);
+    clSetKernelArg(k_tbc, 13, sizeof(cl_mem), &d_ux); clSetKernelArg(k_tbc, 14, sizeof(cl_mem), &d_uy);
+    clSetKernelArg(k_tbc, 15, sizeof(cl_mem), &d_uz);
+    clSetKernelArg(k_tbc, 17, sizeof(cl_mem), &d_A[4]);
+    clSetKernelArg(k_tbc, 18, sizeof(cl_mem), &d_diag);
+
+    size_t g_in[3] = {rnd_up(nx - 2, 8), rnd_up(ny - 2, 8), rnd_up(nz - 2, 4)}, l_in[3] = {8, 8, 4};
+    size_t g_bc = rnd_up(n_bc, 256), l_bc = 256;
+    size_t g_fan = (size_t)std::max(1, (int)nf) * 256, l_fan = 256;
+    size_t g_hx  = (size_t)std::max(1, (int)nh) * 256, l_hx  = 256;
+
+    long nav = 0, qn = 0, hn = 0, hxn = 0;
+    int cur_T = 0;
+    auto t_start = std::chrono::steady_clock::now();
+    char log_fn[600]; snprintf(log_fn, sizeof(log_fn), "%s.log", out_fn);
+    FILE* lt = fopen(log_fn, "w");
+
+    // ZERO-SYNC MAIN LOOP! Only flush/log every 5000 steps!
+    for (long t = 0; t < steps; t++) {
+        int s_idx = (int)(t & 1L), d_idx = 1 - s_idx;
+        cl_int mac = ((t % msub) == 0) ? 1 : 0;
+        cl_int do_avg = (mac && t >= as) ? 1 : 0;
+
+        clSetKernelArg(k_lbm, 14, 4, &mac);
+        clSetKernelArg(k_lbm, 15, 4, &do_avg);
+        clSetKernelArg(k_lbm, 16, sizeof(cl_mem), &d_f[s_idx]);
+        clSetKernelArg(k_lbm, 17, sizeof(cl_mem), &d_f[d_idx]);
+        clSetKernelArg(k_lbm, 21, sizeof(cl_mem), &d_T[cur_T]);
+        cl_chk(clEnqueueNDRangeKernel(q, k_lbm, 3, nullptr, g_in, l_in, 0, nullptr, nullptr), "lbm");
+
+        clSetKernelArg(k_bc, 14, 4, &mac);
+        clSetKernelArg(k_bc, 16, sizeof(cl_mem), &d_f[d_idx]);
+        cl_chk(clEnqueueNDRangeKernel(q, k_bc, 1, nullptr, &g_bc, &l_bc, 0, nullptr, nullptr), "bc");
+
+        if (mac) {
+            if (nf > 0) {
+                clSetKernelArg(k_fan, 6, 4, &do_avg);
+                cl_chk(clEnqueueNDRangeKernel(q, k_fan, 1, nullptr, &g_fan, &l_fan, 0, nullptr, nullptr), "fan");
+                if (do_avg) qn++;
+            }
+            if (heat_on) {
+                if (nh > 0) {
+                    clSetKernelArg(k_hx, 5, 4, &do_avg);
+                    clSetKernelArg(k_hx, 10, sizeof(cl_mem), &d_T[cur_T]);
+                    cl_chk(clEnqueueNDRangeKernel(q, k_hx, 1, nullptr, &g_hx, &l_hx, 0, nullptr, nullptr), "hx");
+                    if (do_avg) hxn++;
+                }
+                int next_T = 1 - cur_T;
+                clSetKernelArg(k_tmp, 6, 4, &do_avg);
+                clSetKernelArg(k_tmp, 14, sizeof(cl_mem), &d_T[cur_T]);
+                clSetKernelArg(k_tmp, 15, sizeof(cl_mem), &d_T[next_T]);
+                cl_chk(clEnqueueNDRangeKernel(q, k_tmp, 3, nullptr, g_in, l_in, 0, nullptr, nullptr), "tmp");
+                cur_T = next_T;
+
+                clSetKernelArg(k_tbc, 10, 4, &do_avg);
+                clSetKernelArg(k_tbc, 16, sizeof(cl_mem), &d_T[cur_T]);
+                cl_chk(clEnqueueNDRangeKernel(q, k_tbc, 1, nullptr, &g_bc, &l_bc, 0, nullptr, nullptr), "tbc");
+                if (do_avg) hn++;
+            }
+            if (do_avg) nav++;
+        }
+
+        if (t > 0 && (t % 5000 == 0)) {
+            clFinish(q);
+            clEnqueueReadBuffer(q, d_fq, CL_TRUE, 0, sizeof(float) * 32, h_fq, 0, nullptr, nullptr);
+            clEnqueueReadBuffer(q, d_hxT, CL_TRUE, 0, sizeof(float) * 8, h_hxT, 0, nullptr, nullptr);
+            fprintf(lt, "%ld %.4f", t, t * dt);
+            for (int k = 0; k < nf; k++) fprintf(lt, " %.6f", h_fq[k]);
+            for (int i = 0; i < nh; i++) fprintf(lt, " H%.2f", h_hxT[i]);
+            fprintf(lt, "\n");
+            fflush(lt);
+            if (!(h_fq[0] == h_fq[0])) { fprintf(stderr, "diverged at step %ld\n", t); return 2; }
+        }
+    }
+    clFinish(q);
+
+    float diag_h[4] = {0};
+    clEnqueueReadBuffer(q, d_diag, CL_TRUE, 0, sizeof(float) * 4, diag_h, 0, nullptr, nullptr);
+    clEnqueueReadBuffer(q, d_fq, CL_TRUE, 0, sizeof(float) * 32, h_fq, 0, nullptr, nullptr);
+    clEnqueueReadBuffer(q, d_fp, CL_TRUE, 0, sizeof(float) * 32, h_fp, 0, nullptr, nullptr);
+    clEnqueueReadBuffer(q, d_qacc, CL_TRUE, 0, sizeof(float) * 32, h_qacc, 0, nullptr, nullptr);
+    clEnqueueReadBuffer(q, d_hxT, CL_TRUE, 0, sizeof(float) * 8, h_hxT, 0, nullptr, nullptr);
+    clEnqueueReadBuffer(q, d_hxa, CL_TRUE, 0, sizeof(float) * 8, h_hxa, 0, nullptr, nullptr);
+
+    double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    double S3 = us * dx * dx * rho0 * 1006.0;
+    printf("[GPU: %s] %ld steps %.2fs %.1f MLUPS t=%.3fs nav=%ld\n",
+           dname, steps, el, (double)steps * (double)N / el / 1e6, (double)steps * dt, nav);
+    if (hn > 0) {
+        printf("heat out %.1f W  volume in %.5f out %.5f m3/s\n",
+               diag_h[0] / hn * S3, diag_h[2] / hn * us * dx * dx, diag_h[1] / hn * us * dx * dx);
+    }
+    for (int k = 0; k < nf; k++) {
+        printf("fan %2d Q %6.2f m3/h (avg %6.2f) dP %6.2f Pa\n",
+               k, h_fq[k] * 3600.0, qn ? h_qacc[k] / qn * 3600.0 : 0.0, h_fp[k]);
+    }
+    for (int i = 0; i < nh; i++) {
+        printf("hx %d T %.3f avg %.3f\n", i, h_hxT[i], hxn ? h_hxa[i] / hxn : 0.0);
+    }
+
+    FILE* lg = fopen(out_fn, "wb");
+    int dd[3] = {nx, ny, nz}; fwrite(dd, 12, 1, lg);
+    double hh[4] = {(double)nav, us, dx, hn ? diag_h[0] / hn * S3 : 0.0}; fwrite(hh, 32, 1, lg);
+    double qa[32]; for (int k = 0; k < 32; k++) qa[k] = qn ? (double)h_qacc[k] / qn : (double)h_fq[k];
+    fwrite(qa, sizeof(qa), 1, lg);
+
+    std::vector<float> buf(N);
+    for (int j = 0; j < 6; j++) {
+        if (nav > 0) {
+            clEnqueueReadBuffer(q, d_A[j], CL_TRUE, 0, N * 4, buf.data(), 0, nullptr, nullptr);
+            float inv_n = 1.0f / (float)nav;
+            for (cl_long c = 0; c < N; c++) buf[c] *= inv_n;
+        } else {
+            cl_mem src_m = (j == 0) ? d_ux : (j == 1) ? d_uy : (j == 2) ? d_uz : (j == 3) ? d_rh : (j == 4) ? d_T[cur_T] : d_A[5];
+            clEnqueueReadBuffer(q, src_m, CL_TRUE, 0, N * 4, buf.data(), 0, nullptr, nullptr);
+            if (j == 3) for (cl_long c = 0; c < N; c++) buf[c] -= 1.0f;
+        }
+        fwrite(buf.data(), 4, N, lg);
+    }
+    fclose(lg);
+    fclose(lt);
+    return 0;
+}

@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.bin
+*.out
+*.out.log
+*.ini
+runs/
+stl_exports/
+solver/bin/
+.DS_Store
+Thumbs.db

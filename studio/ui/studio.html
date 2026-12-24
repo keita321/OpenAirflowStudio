@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="ja" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenAirflow Studio — Universal GPU Thermal-Fluid 3D Simulator</title>
+<style>
+:root{
+  --bg:#131417;--side:rgba(28,29,33,.88);--panel:rgba(34,35,40,.86);--card:rgba(255,255,255,.055);
+  --fill:rgba(255,255,255,.08);--fill2:rgba(255,255,255,.15);--line:rgba(255,255,255,.11);
+  --ink:#f5f5f7;--dim:#98989f;--muted:#6e6e75;
+  --blue:#0a84ff;--blue-h:#3399ff;--green:#30d158;--amber:#ffd60a;--red:#ff453a;--teal:#64d2ff;
+  --shadow:0 14px 40px rgba(0,0,0,.48);--r:12px;
+}
+html[data-theme="light"]{
+  --bg:#e6eaf0;--side:rgba(246,247,250,.9);--panel:rgba(252,252,254,.88);--card:rgba(0,0,0,.04);
+  --fill:rgba(0,0,0,.06);--fill2:rgba(0,0,0,.12);--line:rgba(0,0,0,.1);
+  --ink:#1d1d1f;--dim:#5c5c63;--muted:#86868b;
+  --blue:#007aff;--blue-h:#0062cc;--green:#248a3d;--amber:#b25000;--red:#d70015;--teal:#0071a4;
+  --shadow:0 12px 34px rgba(0,0,0,.14);
+}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0;overflow:hidden}
+body{
+  background:var(--bg);color:var(--ink);
+  font:13px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI Variable Text","Yu Gothic UI",sans-serif;
+  display:grid;grid-template-columns:270px minmax(0,1fr);
+  user-select:none;-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;
+}
+button,input,select{font:inherit;color:inherit}
+button{border:0;background:none;padding:0;cursor:pointer}
+[hidden]{display:none!important}
+.blur{backdrop-filter:blur(32px) saturate(180%);-webkit-backdrop-filter:blur(32px) saturate(180%)}
+
+#side{background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;overflow:hidden;z-index:4}
+#brand{padding:15px 15px 11px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--line)}
+.dots{display:flex;gap:6px;margin-right:3px}.dots i{width:10px;height:10px;border-radius:50%;display:block}
+#brand h1{margin:0;font-size:13.5px;font-weight:660;flex:1}
+.icon-btn{width:27px;height:27px;border-radius:8px;display:grid;place-items:center;color:var(--dim)}
+.icon-btn:hover{background:var(--fill);color:var(--ink)}.icon-btn.on{background:var(--blue);color:#fff}
+
+#prof-wrap{padding:10px 12px 4px;display:grid;gap:5px}
+#prof-wrap label{font-size:10.5px;font-weight:600;color:var(--muted)}
+#prof-sel{
+  width:100%;height:30px;border-radius:8px;border:1px solid var(--line);background:var(--card);
+  padding:0 8px;font-size:12px;outline:none;cursor:pointer;
+}
+#prof-sel option{background:#1c1d21;color:#f5f5f7}
+
+#list{flex:1;overflow-y:auto;padding:4px 10px 12px}
+.cat-h{font-size:10.5px;font-weight:600;color:var(--muted);padding:10px 8px 4px}
+.item{width:100%;text-align:left;padding:8px 10px;border-radius:9px;margin-bottom:2px;display:grid;gap:2px}
+.item:hover{background:var(--fill)}.item.sel{background:var(--blue);color:#fff}
+.item.sel .sub{color:rgba(255,255,255,.82)}
+.item-top{display:flex;align-items:center;gap:6px}
+.item-nm{font-weight:560;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.sub{font-size:11px;color:var(--dim);display:flex;gap:8px}
+.pin{font-size:10px;padding:1px 6px;border-radius:10px;background:var(--fill);color:var(--dim)}
+.pin.pinned{background:var(--amber);color:#111!important;font-weight:700}
+
+#side-foot{padding:10px 12px;border-top:1px solid var(--line);display:grid;gap:6px}
+.ab-btn{height:32px;border-radius:9px;background:var(--card);border:1px solid var(--line);font-size:12px;font-weight:550;display:flex;align-items:center;justify-content:center;gap:6px}
+.ab-btn:hover{background:var(--fill2)}.ab-btn.active{border-color:var(--amber);color:var(--amber)}
+
+#stage{position:relative;overflow:hidden;background:var(--bg)}
+#cv{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#labels{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+#labels span{position:absolute;left:0;top:0;font-size:11px;font-weight:550;white-space:nowrap;padding:2px 8px;border-radius:12px;background:rgba(18,19,24,.76);color:#f5f5f7;border:1px solid rgba(255,255,255,.14)}
+
+#hud{position:absolute;left:18px;top:14px;right:374px;pointer-events:none;display:grid;gap:8px;z-index:3;transition:right .2s}
+body.no-insp #hud{right:18px}
+#hud-title{margin:0;font-size:18px;font-weight:660;text-shadow:0 2px 12px rgba(0,0,0,.4)}
+#hud-sub{font-size:11.5px;color:var(--dim)}
+#pills{display:flex;gap:7px;flex-wrap:wrap}
+.pill{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:6px 10px;min-width:82px;box-shadow:0 4px 18px rgba(0,0,0,.22)}
+.pill .k{font-size:10px;color:var(--dim);display:block}.pill .v{font-size:16px;font-weight:680;display:flex;align-items:baseline;gap:4px}
+.pill .d{font-size:11px;font-weight:600}.good{color:var(--green)}.bad{color:var(--red)}.neu{color:var(--dim)}
+
+#legend{position:absolute;left:18px;bottom:80px;pointer-events:none;z-index:3;display:flex;align-items:center;gap:7px;padding:8px 10px;border-radius:11px;background:var(--panel);border:1px solid var(--line);font-size:10.5px;color:var(--dim)}
+#lg-bar{width:6px;height:110px;border-radius:3px;background:linear-gradient(0deg,#2961ff,#26c7ed 25%,#d6e657 50%,#ff9429 75%,#fa3324)}
+#lg-ticks{display:flex;flex-direction:column;justify-content:space-between;height:110px;text-align:right}
+
+#dock{position:absolute;left:calc(50% - 174px);bottom:18px;transform:translateX(-50%);display:flex;align-items:center;gap:5px;padding:6px 8px;border-radius:15px;background:var(--panel);border:1px solid var(--line);box-shadow:var(--shadow);z-index:5;transition:left .2s;white-space:nowrap}
+body.no-insp #dock{left:50%}
+.d-btn{height:30px;padding:0 10px;border-radius:8px;font-size:12px;display:flex;align-items:center;gap:6px}.d-btn:hover{background:var(--fill)}.d-btn.on{background:var(--blue);color:#fff}
+.d-sep{width:1px;height:18px;background:var(--line);margin:0 2px}
+.seg{display:flex;background:var(--fill);border-radius:8px;padding:2px;gap:1px}
+.seg button{padding:4px 9px;border-radius:6px;font-size:11.5px;color:var(--dim)}.seg button.on{background:var(--panel);color:var(--ink);font-weight:600;box-shadow:0 1px 4px rgba(0,0,0,.25)}
+
+#insp{position:absolute;right:14px;top:14px;bottom:14px;width:348px;border-radius:16px;background:var(--panel);border:1px solid var(--line);box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden;z-index:6;transition:transform .22s,opacity .2s}
+body.no-insp #insp{transform:translateX(370px);opacity:0;pointer-events:none}
+#insp-top{padding:10px 12px;border-bottom:1px solid var(--line);display:flex}
+#insp-tabs{flex:1}#insp-tabs button{flex:1}
+#insp-body{flex:1;overflow-y:auto;padding:12px 14px 18px;display:grid;gap:12px;align-content:start}
+
+.sec-card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:11px 12px;display:grid;gap:9px}
+.sec-card h3{margin:0;font-size:12.5px;font-weight:650;display:flex;justify-content:space-between;align-items:center}
+.sec-card p{margin:0;font-size:11px;color:var(--dim)}
+.row-sp{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sl{display:grid;grid-template-columns:1fr auto;gap:3px 8px;font-size:12px}.sl output{color:var(--dim);font-size:11.5px}.sl input{grid-column:1/-1}
+input[type=range]{appearance:none;width:100%;height:16px;margin:0;background:none;--p:50%}
+input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:linear-gradient(90deg,var(--blue) var(--p),var(--fill2) var(--p))}
+input[type=range]::-webkit-slider-thumb{appearance:none;width:15px;height:15px;margin-top:-5.5px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.45)}
+.sw{appearance:none;width:36px;height:20px;border-radius:10px;background:var(--fill2);position:relative;margin:0;cursor:pointer;flex:none}
+.sw::after{content:"";position:absolute;left:2px;top:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:transform .16s}
+.sw:checked{background:var(--green)}.sw:checked::after{transform:translateX(16px)}
+.txt,.num{height:30px;border-radius:8px;border:1px solid var(--line);background:rgba(0,0,0,.18);padding:0 9px;font-size:12px;user-select:text}
+.txt{width:100%}.num{width:76px;text-align:right}
+.btn-pri{height:36px;border-radius:10px;background:var(--blue);color:#fff;font-weight:620;font-size:12.5px;width:100%}
+.btn-pri:hover{background:var(--blue-h)}
+.btn-sec{height:30px;border-radius:8px;background:var(--fill);font-size:11.5px;font-weight:550;padding:0 10px}
+.btn-sec:hover{background:var(--fill2)}
+.fan-row{display:grid;gap:4px;padding-bottom:7px;border-bottom:1px solid var(--line)}.fan-row:last-child{border:0;padding:0}
+.plate-card{background:rgba(255,214,10,.06);border:1px solid rgba(255,214,10,.25);border-radius:9px;padding:9px;display:grid;gap:6px}
+.plate-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.plate-grid label{display:grid;gap:2px;font-size:10px;color:var(--dim)}.plate-grid input{width:100%;height:26px}
+.pg-track{height:6px;border-radius:3px;background:var(--fill2);overflow:hidden}.pg-fill{height:100%;background:linear-gradient(90deg,var(--blue),var(--teal));transition:width .3s}
+#toast{position:absolute;top:16px;left:50%;transform:translateX(-50%) translateY(-16px);background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:8px 15px;font-size:12.5px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:20}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+#msg{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;color:var(--dim);z-index:2}
+</style>
+</head>
+<body>
+<aside id="side" class="blur">
+  <div id="brand">
+    <div class="dots"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div>
+    <h1>OpenAirflow Studio</h1>
+    <button class="icon-btn" id="btn-theme" title="ダーク/ライト切替">◐</button>
+    <button class="icon-btn on" id="btn-insp" title="インスペクター開閉">◫</button>
+  </div>
+  <div id="prof-wrap">
+    <label for="prof-sel">PCケース プロファイル (JSON自動生成)</label>
+    <select id="prof-sel"></select>
+  </div>
+  <div id="list"></div>
+  <div id="side-foot">
+    <button class="ab-btn" id="btn-ab">⇄ 基準と瞬間比較 (B)</button>
+  </div>
+</aside>
+
+<main id="stage">
+  <canvas id="cv"></canvas>
+  <div id="labels"></div>
+  <div id="msg">プロファイルと3D流体データを読み込み中...</div>
+  <div id="hud">
+    <div><h2 id="hud-title">—</h2><div id="hud-sub"></div></div>
+    <div id="pills"></div>
+  </div>
+  <div id="legend" class="blur"><div id="lg-ticks"><span>+38℃</span><span>+28</span><span>+19</span><span>+9</span><span>室温</span></div><div id="lg-bar"></div></div>
+  <div id="dock" class="blur">
+    <div class="seg" id="cam-seg"></div>
+    <div class="d-sep"></div>
+    <button class="d-btn" id="btn-play">⏸ 再生中</button>
+    <button class="d-btn" id="btn-slice">▦ 温度断面</button>
+  </div>
+  <aside id="insp" class="blur">
+    <div id="insp-top"><div class="seg" id="insp-tabs"><button class="on" data-tab="view">表示・流体</button><button data-tab="sim">条件・計算</button></div></div>
+    <div id="insp-body"></div>
+  </aside>
+  <div id="toast" class="blur"></div>
+</main>
+
+<script>
+(() => {
+const $ = id => document.getElementById(id);
+const el = (t, a, ...k) => {
+  const e = document.createElement(t);
+  for (const [n, v] of Object.entries(a || {})) n === 'class' ? e.className = v : n.startsWith('on') ? e[n] = v : (n in e && n !== 'type' ? e[n] = v : e.setAttribute(n, v));
+  for (const c of k) if (c != null) e.append(c);
+  return e;
+};
+const api = async (p, b) => {
+  const r = await fetch(p, b === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(b)});
+  const j = await r.json(); if (!r.ok) throw Error(j.error || 'Error'); return j;
+};
+const toast = m => { const t=$('toast'); t.textContent=m; t.classList.add('show'); clearTimeout(toast._t); toast._t=setTimeout(()=>t.classList.remove('show'),2500); };
+const fillS = i => i.style.setProperty('--p', ((i.value - i.min)/Math.max(1e-6, i.max - i.min)*100) + '%');
+const mkSlider = (lbl, mn, mx, st, v, fmt, on) => {
+  const o = el('output', {textContent: fmt(v)}), i = el('input', {type:'range', min:mn, max:mx, step:st, value:v});
+  i.oninput = () => { fillS(i); o.textContent = fmt(+i.value); on && on(+i.value); }; fillS(i);
+  const w = el('label', {class:'sl'}, el('span', {textContent:lbl}), o, i);
+  w.set = x => { i.value = x; fillS(i); o.textContent = fmt(+i.value); }; return w;
+};
+const mkSeg = (opts, v, on) => {
+  const w = el('div', {class:'seg'}), bs = opts.map(([k, l]) => el('button', {type:'button', textContent:l, onclick:()=>{ w.set(k); on && on(k); }}));
+  w.set = k => { w.v = k; bs.forEach((b, i) => b.classList.toggle('on', opts[i][0] === k)); };
+  w.append(...bs); w.set(v); return w;
+};
+
+const S = {n: 180000, len: 22, slow: 0.11, fog: 0.25, part: 0.50, cut: 0, play: true, labels: true, showBaf: true, sliceAxis: 0, slicePos: 0.38, sliceAlpha: 0.85};
+const cam = {az: 3.62, el: 0.28, d: 1050, c: [0, 0, 230]};
+const VIEWS = [['立体', 3.62, 0.28], ['ガラス側', Math.PI, 0.04], ['前', Math.PI*1.5, 0.04], ['後ろ', Math.PI*0.5, 0.1], ['上', 3.62, 1.48]];
+
+let PROFILES = {}, CUR_PID = '', ITEMS = [], CUR = null, PIN_ID = null, PREV_ID = null;
+let curTab = 'view', JOB = {state:'idle'}, SIM = {name:'', grid:'fast', gpu_w:500, cpu_w:131, room:20.2, rpm:{}, dirs:{}, c1:[], custom:[]};
+let GL = null;
+
+// --- WebGL2 Engine (supports live profile mesh hot-swapping!) ---
+function initGL() {
+  const cv = $('cv'), gl = cv.getContext('webgl2', {antialias:true, alpha:false, powerPreference:'high-performance'});
+  const u8 = s => { const b=atob(s), a=new Uint8Array(b.length); for(let i=0;i<b.length;i++) a[i]=b.charCodeAt(i); return a; };
+  const H = '#version 300 es\nprecision highp float;precision highp int;\n';
+  const COL = `vec3 heat(float t){float s=clamp(t/38.,0.,1.)*4.;vec3 a=vec3(.16,.38,1.),b=vec3(.15,.78,.93),c=vec3(.84,.90,.34),d=vec3(1.,.58,.16),e=vec3(.98,.20,.14);return s<1.?mix(a,b,s):s<2.?mix(b,c,s-1.):s<3.?mix(c,d,s-2.):mix(d,e,s-3.);}`;
+  const FLD = `uniform highp sampler3D F;uniform vec3 lo,sz;vec4 fld(vec3 p){return textureLod(F,(p-lo)/sz,0.);}`;
+  const prog = (vs, fs, tf) => {
+    const p = gl.createProgram();
+    for (const [ty, src] of [[gl.VERTEX_SHADER, vs],[gl.FRAGMENT_SHADER, fs]]) {
+      const sh = gl.createShader(ty); gl.shaderSource(sh, H+src); gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(sh));
+      gl.attachShader(p, sh);
+    }
+    if (tf) gl.transformFeedbackVaryings(p, tf, gl.INTERLEAVED_ATTRIBS);
+    gl.linkProgram(p);
+    const u = {}; for (let i=0,n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i<n;i++) { const nm=gl.getActiveUniform(p,i).name; u[nm.replace('[0]','')]=gl.getUniformLocation(p,nm); }
+    return {p, u};
+  };
+  const mul = (a,b) => { const o=new Float32Array(16); for(let i=0;i<4;i++)for(let j=0;j<4;j++)for(let k=0;k<4;k++) o[i*4+j]+=a[k*4+j]*b[i*4+k]; return o; };
+  let M, eye, fwd, rt, up, asp;
+  const updCam = () => {
+    const w=cv.clientWidth||1, h=cv.clientHeight||1; asp=w/h;
+    const ce=Math.cos(cam.el), se=Math.sin(cam.el), dir=[ce*Math.cos(cam.az), ce*Math.sin(cam.az), se], D=cam.d*Math.max(1,1/asp);
+    eye=cam.c.map((v,i)=>v+dir[i]*D); fwd=dir.map(v=>-v); rt=[-Math.sin(cam.az),Math.cos(cam.az),0];
+    up=[rt[1]*fwd[2]-rt[2]*fwd[1], rt[2]*fwd[0]-rt[0]*fwd[2], rt[0]*fwd[1]-rt[1]*fwd[0]];
+    const f=1/Math.tan(.31), n=20, r=4500, dot=v=>-(v[0]*eye[0]+v[1]*eye[1]+v[2]*eye[2]);
+    M = mul(new Float32Array([f/asp,0,0,0, 0,f,0,0, 0,0,(r+n)/(n-r),-1, 0,0,2*r*n/(n-r),0]),
+            new Float32Array([rt[0],up[0],-fwd[0],0, rt[1],up[1],-fwd[1],0, rt[2],up[2],-fwd[2],0, dot(rt),dot(up),-dot(fwd),1]));
+  };
+
+  const stepP = prog(`layout(location=0)in vec4 a;layout(location=1)in float b;out vec4 oa;out float ob;uniform float dt,seed,life;uniform vec3 bmin,bmax;uniform highp sampler3D W;${FLD}
+    uint hsh(uint x){x^=x>>16;x*=0x7feb352du;x^=x>>15;x*=0x846ca68bu;return x^(x>>16);}
+    void main(){uint s=hsh(uint(gl_VertexID)*7u+uint(seed*1e6));float r[4];for(int i=0;i<4;i++){s=hsh(s+uint(i)*0x9e3779b9u);r[i]=float(s>>8)/16777216.;}
+    vec3 p=a.xyz,v=fld(p).xyz*1000.;vec3 m=fld(p+v*dt*.5).xyz*1000.;p+=m*dt;float g=a.w+dt;vec3 q=(p-lo)/sz;
+    bool dead=g>b||any(lessThan(q,vec3(.004)))||any(greaterThan(q,vec3(.996)))||length(m)<12.||texture(W,q).r>.5;
+    if(dead){p=mix(bmin,bmax,vec3(r[0],r[1],r[2]));g=0.;ob=life*(.35+.65*r[3]);if(texture(W,(p-lo)/sz).r>.5)ob=0.;}else ob=b;oa=vec4(p,g);}`,`out vec4 c;void main(){c=vec4(0);}`,['oa','ob']);
+  const lineP = prog(`layout(location=0)in vec4 a;layout(location=1)in float b;uniform mat4 M;uniform float len,cut,dim;uniform vec3 fw,ey;out vec4 c;${FLD}${COL}
+    void main(){int k=gl_VertexID;vec3 p=a.xyz;float h=min(len,a.w)/6.;for(int i=0;i<k;i++){vec3 v=fld(p).xyz*1000.;p-=fld(p-v*h*.5).xyz*1000.*h;}
+    float f=float(k)/6.;gl_Position=M*vec4(p,1);float z=dot(p-ey,fw);float al=(1.-f*.92)*smoothstep(0.,.05,a.w)*smoothstep(0.,.14,b-a.w)*dim*step(cut,z);
+    c=vec4(heat(fld(p).w),al);if(b<=0.)gl_Position=vec4(2,2,2,1);}`,`in vec4 c;out vec4 o;void main(){o=vec4(c.rgb*c.a,c.a);}`);
+  const meshP = prog(`layout(location=0)in vec3 a;uniform mat4 M;uniform float sc;out vec3 p;void main(){p=a*sc;gl_Position=M*vec4(p,1);}`,
+    `in vec3 p;uniform vec3 col,ey,fw;uniform float al,cut;out vec4 o;void main(){if(dot(p-ey,fw)<cut)discard;vec3 n=normalize(cross(dFdx(p),dFdy(p))),v=normalize(ey-p);float d=abs(dot(n,normalize(vec3(-.45,-.5,.74)))),r=pow(1.-abs(dot(n,v)),2.6);o=vec4((col*(.30+.60*d)+r*.16)*al,al);}`);
+  const edgeP = prog(`layout(location=0)in vec3 a;uniform mat4 M;void main(){gl_Position=M*vec4(a*.02,1);}`,`uniform vec3 col;uniform float al;out vec4 o;void main(){o=vec4(col*al,al);}`);
+  const fogP = prog(`out vec2 q;void main(){q=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(q,0,1);}`,
+    `in vec2 q;uniform vec3 ey,fw,rt,up,bmin,bmax;uniform float as,al,cut;uniform highp sampler3D W;out vec4 o;${FLD}${COL}
+    void main(){vec3 d=normalize(fw+(q.x*as*rt+q.y*up)*.3203);vec3 a=(bmin-ey)/d,b=(bmax-ey)/d,s=min(a,b),e=max(a,b);
+    float t0=max(max(s.x,s.y),max(s.z,cut/dot(d,fw))),t1=min(e.x,min(e.y,e.z));if(t1<=t0){o=vec4(0);return;}
+    float n=64.,h=(t1-t0)/n,j=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453);vec4 c=vec4(0);
+    for(float i=0.;i<n;i++){vec3 p=ey+d*(t0+(i+j)*h);if(texture(W,(p-lo)/sz).r>.5)continue;float T=fld(p).w;float k=1.-exp(-h*al*(.0005+.0072*smoothstep(5.,34.,T)));c+=(1.-c.a)*k*vec4(heat(T),1.);if(c.a>.96)break;}o=c;}`);
+  const sliceP = prog(`layout(location=0)in vec3 a;uniform mat4 M;out vec3 p;void main(){p=a;gl_Position=M*vec4(p,1);}`,
+    `in vec3 p;uniform float al;uniform highp sampler3D W;out vec4 o;${FLD}${COL}
+    void main(){vec3 q=(p-lo)/sz;if(any(lessThan(q,vec3(0.)))||any(greaterThan(q,vec3(1.))))discard;if(texture(W,q).r>.5){o=vec4(vec3(.12,.14,.18)*al*.65,al*.65);return;}
+    float T=fld(p).w;vec3 col=mix(heat(T),vec3(1.),smoothstep(.04,.0,abs(fract(T/5.)-.5))*.22);o=vec4(col*al,al);}`);
+
+  let parts = [], edgeVa = null, edgeCount = 0, fld = null, bmin = [-121,-246,23], bmax = [122,238,476], labEls = [];
+  const baf = {va: gl.createVertexArray(), buf: gl.createBuffer(), n: 0};
+  gl.bindVertexArray(baf.va); gl.bindBuffer(gl.ARRAY_BUFFER, baf.buf); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+  const slq = {va: gl.createVertexArray(), buf: gl.createBuffer()};
+  gl.bindVertexArray(slq.va); gl.bindBuffer(gl.ARRAY_BUFFER, slq.buf); gl.bufferData(gl.ARRAY_BUFFER, 72, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0); gl.bindVertexArray(null);
+
+  const MAX_P = 500000, noneVa = gl.createVertexArray(), TF = gl.createTransformFeedback();
+  const PB = [0,1].map(() => {
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, MAX_P*20, gl.DYNAMIC_COPY);
+    const va = [0,1].map(dv => {
+      const a = gl.createVertexArray(); gl.bindVertexArray(a); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,4,gl.FLOAT,false,20,0); gl.vertexAttribDivisor(0,dv);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,1,gl.FLOAT,false,20,16); gl.vertexAttribDivisor(1,dv);
+      return a;
+    });
+    return {b, va};
+  });
+  gl.bindVertexArray(null);
+
+  let pCur = 0, need = true, dirty = true;
+  const mkTex = (dims, intf, fmt, ty, data, filt) => {
+    const x = gl.createTexture(); gl.bindTexture(gl.TEXTURE_3D, x); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage3D(gl.TEXTURE_3D, 0, intf, dims[0], dims[1], dims[2], 0, fmt, ty, data);
+    for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) gl.texParameteri(gl.TEXTURE_3D, p, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, filt); gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, filt);
+    return x;
+  };
+
+  function setProfileMesh(meshData, prof) {
+    parts = meshData.mesh.map(m => {
+      const va = gl.createVertexArray(); gl.bindVertexArray(va);
+      const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.bufferData(gl.ARRAY_BUFFER, new Int16Array(u8(m.v).buffer), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.SHORT,false,0,0);
+      const ib = gl.createBuffer(); const idx = new Uint16Array(u8(m.i).buffer);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+      return {va, n: idx.length, c: m.c.map(v => v/255)};
+    });
+    edgeVa = gl.createVertexArray(); gl.bindVertexArray(edgeVa);
+    const ed = new Int16Array(u8(meshData.edge).buffer);
+    const eb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, eb); gl.bufferData(gl.ARRAY_BUFFER, ed, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.SHORT,false,0,0); gl.bindVertexArray(null);
+    edgeCount = ed.length / 3;
+    const I = prof.interior;
+    bmin = [I.x[0], I.y[0], I.z[0]]; bmax = [I.x[1], I.y[1], I.z[1]];
+    cam.c = [(I.x[0]+I.x[1])/2, (I.y[0]+I.y[1])/2, (I.z[0]+I.z[1])/2];
+    $('labels').innerHTML = '';
+    labEls = (prof.labels || []).map(l => { const s = el('span', {textContent:l[0]}); $('labels').append(s); return {l, e:s}; });
+    need = true;
+  }
+
+  async function loadAir(buf) {
+    const raw = new Uint8Array(await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+    const hlen = new DataView(raw.buffer).getUint32(4, true);
+    const h = JSON.parse(new TextDecoder().decode(raw.subarray(8, 8+hlen)));
+    const N = h.n[0]*h.n[1]*h.n[2], a = raw.subarray(8+hlen, 8+hlen+N*4), s = raw.subarray(8+hlen+N*4);
+    const o = new Float32Array(N*4), lut = new Float32Array(256);
+    for (let i=0;i<256;i++){ const v=(i-128)/127; lut[i]=i?Math.sign(v)*v*v*h.vmax:0; }
+    for (let j=0;j<N*4;j+=4){ o[j]=lut[a[j]]; o[j+1]=lut[a[j+1]]; o[j+2]=lut[a[j+2]]; o[j+3]=a[j+3]/5; }
+    const m = new Uint8Array(N); for(let i=0;i<N;i++) m[i]=(s[i>>3]>>(7-(i&7)))&1?255:0;
+    if (fld) { gl.deleteTexture(fld.F); gl.deleteTexture(fld.W); }
+    fld = {F: mkTex(h.n, gl.RGBA16F, gl.RGBA, gl.FLOAT, o, gl.LINEAR), W: mkTex(h.n, gl.R8, gl.RED, gl.UNSIGNED_BYTE, m, gl.NEAREST), lo: h.lo, sz: h.n.map(v=>v*h.h)};
+    dirty = true; need = true;
+  }
+
+  function setBaffles(pid, modIds, customs) {
+    const verts = [], bm = PROFILES[pid]?.baffle_meshes || {};
+    for (const id of (modIds || [])) if (bm[id]) for (const v of bm[id].verts) verts.push(v);
+    for (const p of (customs || [])) {
+      const cx=+p.x, cy=+p.y, cz=+p.z, hw=+p.width/2, hl=+p.length/2, ht=1.5;
+      const rx=(+p.tilt_yz||0)*Math.PI/180, ca=Math.cos(-rx), sa=Math.sin(-rx);
+      const V=[]; for(const sz of[-1,1])for(const[sx,sy]of[[-1,-1],[1,-1],[1,1],[-1,1]]){ const vy=sy*hl, vz=sz*ht; V.push([cx+sx*hw, cy+vy*ca+vz*sa, cz-vy*sa+vz*ca]); }
+      for(const[a,b,c2,d]of[[0,2,1,3],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]) for(const i of (a===0&&b===2?[0,2,1,0,3,2]:[a,b,c2,a,c2,d])) verts.push(...V[i]);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, baf.buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null); baf.n = verts.length / 3; need = true;
+  }
+
+  const bindF = (P, f) => {
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_3D, f.F); gl.uniform1i(P.u.F, 0);
+    gl.uniform3fv(P.u.lo, f.lo); gl.uniform3fv(P.u.sz, f.sz);
+    if (P.u.W) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_3D, f.W); gl.uniform1i(P.u.W, 1); }
+  };
+  const move = dt => {
+    gl.useProgram(stepP.p); bindF(stepP, fld);
+    gl.uniform1f(stepP.u.dt, dt); gl.uniform1f(stepP.u.seed, Math.random()); gl.uniform1f(stepP.u.life, 0.9);
+    gl.uniform3fv(stepP.u.bmin, bmin); gl.uniform3fv(stepP.u.bmax, bmax);
+    gl.bindVertexArray(PB[pCur].va[0]); gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, TF);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, PB[1-pCur].b);
+    gl.enable(gl.RASTERIZER_DISCARD); gl.beginTransformFeedback(gl.POINTS); gl.drawArrays(gl.POINTS, 0, S.n); gl.endTransformFeedback(); gl.disable(gl.RASTERIZER_DISCARD);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null); gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null); pCur = 1 - pCur;
+  };
+  const resetP = () => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, PB[pCur].b); const a = new Float32Array(MAX_P*5); for(let i=0;i<MAX_P;i++) a[i*5+3]=10;
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, a); gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    for (let i=0;i<30;i++) move(0.9/30);
+  };
+
+  function draw() {
+    const dpr = Math.min(devicePixelRatio||1, 2), w = Math.round(cv.clientWidth*dpr), h = Math.round(cv.clientHeight*dpr);
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    updCam();
+    const isL = document.documentElement.dataset.theme === 'light';
+    gl.viewport(0,0,w,h);
+    if (isL) gl.clearColor(.90,.92,.94,1); else gl.clearColor(.075,.078,.09,1);
+    gl.depthMask(true); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.enable(gl.DEPTH_TEST);
+    const D0 = Math.hypot(eye[0]-cam.c[0], eye[1]-cam.c[1], eye[2]-cam.c[2]), cut = S.cut ? D0-320+S.cut*560 : 0;
+
+    if (S.part > 0 || (S.showBaf && baf.n > 0)) {
+      gl.useProgram(meshP.p); gl.uniformMatrix4fv(meshP.u.M, false, M);
+      gl.uniform3fv(meshP.u.ey, eye); gl.uniform3fv(meshP.u.fw, fwd); gl.uniform1f(meshP.u.cut, cut);
+      for (const pass of [0,1]) {
+        gl.colorMask(!!pass,!!pass,!!pass,!!pass); gl.depthMask(!pass); gl.depthFunc(pass?gl.LEQUAL:gl.LESS);
+        if (S.part > 0) { gl.uniform1f(meshP.u.sc, .02); gl.uniform1f(meshP.u.al, S.part); for (const p of parts) { gl.bindVertexArray(p.va); gl.uniform3fv(meshP.u.col, p.c); gl.drawElements(gl.TRIANGLES, p.n, gl.UNSIGNED_SHORT, 0); } }
+        if (S.showBaf && baf.n > 0) { gl.bindVertexArray(baf.va); gl.uniform1f(meshP.u.sc, 1); gl.uniform1f(meshP.u.al, .78); gl.uniform3fv(meshP.u.col, [1,.84,.22]); gl.drawArrays(gl.TRIANGLES, 0, baf.n); }
+      }
+    }
+    gl.depthMask(false); gl.disable(gl.DEPTH_TEST);
+    if (edgeVa) { gl.useProgram(edgeP.p); gl.uniformMatrix4fv(edgeP.u.M, false, M); gl.uniform3fv(edgeP.u.col, isL?[.22,.26,.32]:[.64,.70,.76]); gl.uniform1f(edgeP.u.al, (isL?.16:.10)+.18*S.part); gl.bindVertexArray(edgeVa); gl.drawArrays(gl.LINES, 0, edgeCount); }
+    if (fld && S.fog > 0) {
+      gl.useProgram(fogP.p); bindF(fogP, fld); gl.uniform3fv(fogP.u.ey, eye); gl.uniform3fv(fogP.u.fw, fwd); gl.uniform3fv(fogP.u.rt, rt); gl.uniform3fv(fogP.u.up, up);
+      gl.uniform3fv(fogP.u.bmin, bmin); gl.uniform3fv(fogP.u.bmax, bmax); gl.uniform1f(fogP.u.as, asp); gl.uniform1f(fogP.u.al, S.fog); gl.uniform1f(fogP.u.cut, cut);
+      gl.bindVertexArray(noneVa); gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    if (fld && S.sliceAxis > 0) {
+      let q; const [x0,y0,z0]=bmin, [x1,y1,z1]=bmax;
+      if (S.sliceAxis===1){ const x=x0+(x1-x0)*S.slicePos; q=[x,y0,z0,x,y1,z0,x,y1,z1,x,y0,z0,x,y1,z1,x,y0,z1]; }
+      else if (S.sliceAxis===2){ const y=y0+(y1-y0)*S.slicePos; q=[x0,y,z0,x1,y,z0,x1,y,z1,x0,y,z0,x1,y,z1,x0,y,z1]; }
+      else { const z=z0+(z1-z0)*S.slicePos; q=[x0,y0,z,x1,y0,z,x1,y1,z,x0,y0,z,x1,y1,z,x0,y1,z]; }
+      gl.bindBuffer(gl.ARRAY_BUFFER, slq.buf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(q)); gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      gl.enable(gl.DEPTH_TEST); gl.useProgram(sliceP.p); bindF(sliceP, fld); gl.uniformMatrix4fv(sliceP.u.M, false, M); gl.uniform1f(sliceP.u.al, S.sliceAlpha);
+      gl.bindVertexArray(slq.va); gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+    if (fld && S.n > 0) {
+      gl.useProgram(lineP.p); bindF(lineP, fld); gl.uniformMatrix4fv(lineP.u.M, false, M); gl.uniform1f(lineP.u.len, S.len/1000);
+      gl.uniform3fv(lineP.u.fw, fwd); gl.uniform3fv(lineP.u.ey, eye); gl.uniform1f(lineP.u.cut, cut);
+      gl.bindVertexArray(PB[pCur].va[1]); gl.enable(gl.DEPTH_TEST);
+      const al = Math.min(.88, .52*Math.sqrt(150000/Math.max(10000,S.n))*Math.max(.8,dpr*.8));
+      for (const [fn, dm] of S.part>0?[[gl.GREATER,.22],[gl.LEQUAL,1]]:[[gl.ALWAYS,1]]) { gl.depthFunc(fn); gl.uniform1f(lineP.u.dim, al*dm); gl.drawArraysInstanced(gl.LINE_STRIP, 0, 7, S.n); }
+      gl.depthFunc(gl.LESS);
+    }
+    gl.bindVertexArray(null);
+    $('labels').hidden = !S.labels;
+    if (S.labels) for (const {l, e} of labEls) {
+      const q = [0,1,3].map(i => M[i]*l[1]+M[4+i]*l[2]+M[8+i]*l[3]+M[12+i]); e.hidden = q[2] <= 10;
+      if (q[2] > 10) e.style.transform = `translate(${(q[0]/q[2]*.5+.5)*cv.clientWidth}px,${(.5-q[1]/q[2]*.5)*cv.clientHeight}px) translate(-50%,-50%)`;
+    }
+  }
+  let last = 0;
+  (function loop(t) {
+    const dt = Math.min(.05, (t-last)/1000||.016); last = t;
+    if (fld) { if (dirty) { resetP(); dirty=false; need=true; } if (S.play && S.n>0) { const s=dt*S.slow, k=Math.max(1,Math.ceil(s/.0025)); for(let i=0;i<k;i++) move(s/k); need=true; } }
+    if (need) { draw(); need = false; }
+    requestAnimationFrame(loop);
+  })(0);
+
+  const pts = new Map();
+  cv.oncontextmenu = e => e.preventDefault();
+  cv.onpointerdown = e => { cv.setPointerCapture(e.pointerId); pts.set(e.pointerId, [e.clientX, e.clientY]); };
+  cv.onpointermove = e => {
+    const o = pts.get(e.pointerId); if (!o) return;
+    const dx = e.clientX-o[0], dy = e.clientY-o[1]; pts.set(e.pointerId, [e.clientX, e.clientY]);
+    if (e.buttons&6||e.shiftKey) { const k=cam.d*.64/cv.clientHeight; for(let i=0;i<3;i++) cam.c[i]+=(-dx*rt[i]+dy*up[i])*k; }
+    else { cam.az -= dx*.007; cam.el = Math.max(-1.48, Math.min(1.48, cam.el+dy*.007)); }
+    need = true;
+  };
+  cv.onpointerup = cv.onpointercancel = e => pts.delete(e.pointerId);
+  cv.addEventListener('wheel', e => { e.preventDefault(); cam.d = Math.max(220, Math.min(2400, cam.d*Math.exp(e.deltaY*.0011))); need = true; }, {passive:false});
+  new ResizeObserver(() => { need = true; }).observe(cv);
+  return {setProfileMesh, loadAir, setBaffles, clearFlow:()=>{ fld=null; need=true; }, redraw:()=>{ need=true; }};
+}
+
+// --- Profile Switching & UI ---
+async function switchProfile(pid, keepFlow = false) {
+  CUR_PID = pid; $('prof-sel').value = pid;
+  const prof = PROFILES[pid];
+  const mesh = await api('/api/mesh/' + pid);
+  GL.setProfileMesh(mesh, prof);
+  // Init SIM form defaults from profile
+  SIM = {name:'', grid:'fast', gpu_w:500, cpu_w:131, room:prof.ambient_c||22, rpm:{}, dirs:{}, c1:Object.keys(prof.baffle_meshes||{}), custom:[]};
+  for (const f of prof.fans) { SIM.rpm[f.group] = f.rpm; SIM.dirs[f.group] = f.dir; }
+  if (!keepFlow) {
+    const matching = ITEMS.filter(x => (x.meta?.profile_id || 'frame4500x_rtx5090_aio360') === pid);
+    if (matching.length) await selectItem(matching[0]);
+    else { CUR = null; GL.clearFlow(); GL.setBaffles(pid, SIM.c1, []); $('msg').hidden = false; $('msg').textContent = 'このプロファイルはまだ未計算です。「条件・計算」タブからGPU計算を実行できます。'; renderHUD(); }
+  }
+  renderList(); renderInspector();
+}
+
+function renderHUD() {
+  if (!CUR) { $('hud-title').textContent = PROFILES[CUR_PID]?.name || '—'; $('hud-sub').textContent = PROFILES[CUR_PID]?.description || ''; $('pills').innerHTML = ''; return; }
+  const h = CUR.h, m = CUR.meta || {}, ref = ITEMS.find(x => x.id === PIN_ID);
+  const diff = ref && ref.id !== CUR.id;
+  $('hud-title').textContent = h.name;
+  $('hud-sub').textContent = `${h.grid}  •  室温 ${h.room ?? 22}℃` + (diff ? `  •  比較基準: ${ref.h.name}` : '');
+  const get = (it, k) => k==='water'?it.h.water:k==='rad'?it.h.rad:k==='gpu'?it.h.gpu:(it.meta?.[k]??null);
+  const pills = [];
+  for (const [lbl, k, u, isT] of [['CPU水温','water','℃',1],['ラジ吸気','rad','℃',1],['GPU吸気','gpu','℃',1],['GPUフィン','Thx_gpu','℃',1],['VRM','Tvrm','℃',1],['騒音','noise_db','dB',0]]) {
+    const v = get(CUR, k); if (v == null) continue;
+    const rv = diff ? get(ref, k) : null;
+    const df = rv != null ? v - rv : null;
+    pills.push(el('div', {class:'pill blur'}, el('span', {class:'k', textContent:lbl}),
+      el('span', {class:'v'}, (isT?'+':'')+v.toFixed(1), el('small', {style:'font-size:11px;color:var(--dim)', textContent:u}),
+        df != null ? el('span', {class:'d '+(Math.abs(df)<.15?'neu':df<0?'good':'bad'), textContent:(df>=0?'+':'')+df.toFixed(1)}) : null)));
+  }
+  $('pills').replaceChildren(...pills);
+}
+
+function renderList() {
+  const frag = document.createDocumentFragment();
+  const filtered = ITEMS.filter(x => (x.meta?.profile_id || 'frame4500x_rtx5090_aio360') === CUR_PID);
+  frag.append(el('div', {class:'cat-h', textContent:`結果 (${filtered.length}件)`}));
+  for (const it of filtered) {
+    const pin = el('button', {class:'pin'+(it.id===PIN_ID?' pinned':''), textContent:it.id===PIN_ID?'基準':'比較', onclick:e=>{ e.stopPropagation(); PIN_ID=it.id; renderList(); renderHUD(); }});
+    frag.append(el('div', {class:'item'+(CUR&&CUR.id===it.id?' sel':''), onclick:()=>selectItem(it)},
+      el('div', {class:'item-top'}, el('span', {class:'item-nm', textContent:it.h.name}), pin),
+      el('div', {class:'sub'}, el('span', {textContent:`水温 +${it.h.water.toFixed(1)}℃`}), el('span', {textContent:`GPU +${it.h.gpu.toFixed(1)}℃`}))));
+  }
+  $('list').replaceChildren(frag);
+}
+
+async function selectItem(it) {
+  if (!it) return;
+  if (CUR && CUR.id !== it.id) PREV_ID = CUR.id;
+  CUR = it;
+  const pid = it.meta?.profile_id || 'frame4500x_rtx5090_aio360';
+  if (pid !== CUR_PID && PROFILES[pid]) await switchProfile(pid, true);
+  renderList(); renderHUD();
+  $('msg').hidden = false; $('msg').textContent = '3D流体データを展開中...';
+  await GL.loadAir(await (await fetch('/api/result/' + it.id)).arrayBuffer());
+  GL.setBaffles(CUR_PID, it.meta?.c1_modules || [], it.meta?.custom_plates || []);
+  $('msg').hidden = true;
+}
+
+function renderInspector() {
+  const body = $('insp-body'), prof = PROFILES[CUR_PID]; if (!prof) return;
+  if (curTab === 'view') {
+    const slSeg = mkSeg([[0,'OFF'],[1,'X側面'],[2,'Y正面'],[3,'Z水平']], S.sliceAxis, k => { S.sliceAxis=k; $('btn-slice').classList.toggle('on',k>0); GL.redraw(); renderInspector(); });
+    body.replaceChildren(
+      el('div', {class:'sec-card'}, el('h3', {textContent:'流体パーティクル制御'}),
+        mkSlider('粒の数', 0, 500000, 10000, S.n, v=>v?(v/10000).toFixed(0)+'万粒':'OFF', v=>{ S.n=v; GL.redraw(); }),
+        mkSlider('流線の長さ', 4, 100, 2, S.len, v=>v+' ms', v=>{ S.len=v; GL.redraw(); }),
+        mkSlider('流れる速さ', .01, .55, .01, S.slow, v=>Math.round(v*100)+'%', v=>{ S.slow=v; })),
+      el('div', {class:'sec-card'}, el('h3', {textContent:'3D 温度断面ヒートマップ'}), slSeg,
+        S.sliceAxis > 0 ? mkSlider('断面位置', .02, .98, .01, S.slicePos, v=>Math.round(v*100)+'%', v=>{ S.slicePos=v; GL.redraw(); }) : null),
+      el('div', {class:'sec-card'}, el('h3', {textContent:'筐体・整流板'}),
+        mkSlider('温度のもや', 0, 1, .05, S.fog, v=>Math.round(v*100)+'%', v=>{ S.fog=v; GL.redraw(); }),
+        mkSlider('部品の不透明度', 0, 1, .05, S.part, v=>Math.round(v*100)+'%', v=>{ S.part=v; GL.redraw(); }),
+        mkSlider('手前カット', 0, 1, .02, S.cut, v=>Math.round(v*100)+'%', v=>{ S.cut=v; GL.redraw(); }),
+        el('label', {class:'row-sp'}, el('span', {textContent:'3D整流板を表示'}), el('input', {type:'checkbox', class:'sw', checked:S.showBaf, onchange:e=>{ S.showBaf=e.target.checked; GL.redraw(); }})),
+        el('label', {class:'row-sp'}, el('span', {textContent:'パーツ名ラベル'}), el('input', {type:'checkbox', class:'sw', checked:S.labels, onchange:e=>{ S.labels=e.target.checked; GL.redraw(); }})))
+    );
+  } else {
+    GL.setBaffles(CUR_PID, SIM.c1, SIM.custom);
+    // Group unique fan groups dynamically from ANY JSON profile!
+    const grps = new Map();
+    for (const f of prof.fans) if (!grps.has(f.group)) grps.set(f.group, f);
+    const fanRows = [...grps.values()].map(f => {
+      const k = f.group;
+      const sl = mkSlider(f.name, 0, Math.round(f.rpm0 * 1.1), 50, SIM.rpm[k] ?? f.rpm, v => v ? v+' rpm' : '停止', v => { SIM.rpm[k] = v; });
+      const dirUi = f.reversible ? mkSeg([[f.dir, '標準'], [-f.dir, '反転']], SIM.dirs[k] ?? f.dir, d => { SIM.dirs[k] = d; }) : el('span', {style:'font-size:10.5px;color:var(--dim)', textContent:'固定'});
+      return el('div', {class:'fan-row'}, el('div', {class:'row-sp'}, el('b', {style:'font-size:12px', textContent:f.name}), dirUi), sl);
+    });
+    const bafRows = Object.entries(prof.baffle_meshes || {}).map(([id, info]) => el('label', {class:'row-sp'},
+      el('span', {style:'font-size:12px', textContent:info.label}),
+      el('input', {type:'checkbox', class:'sw', checked:SIM.c1.includes(id), onchange:e=>{
+        SIM.c1 = e.target.checked ? [...new Set([...SIM.c1, id])] : SIM.c1.filter(x=>x!==id);
+        GL.setBaffles(CUR_PID, SIM.c1, SIM.custom);
+      }})
+    ));
+    const nmInp = el('input', {class:'txt', placeholder:'計算タイトル (任意)', value:SIM.name, oninput:e=>SIM.name=e.target.value});
+    const gSeg = mkSeg([['fast','高速 5mm (~25秒)'],['fine','精密 4mm (~60秒)'],['ultra','2.5mm (~5分)']], SIM.grid, g=>SIM.grid=g);
+    const runCard = el('div', {class:'sec-card'});
+    if (JOB.state === 'run') {
+      runCard.append(el('b', {textContent:JOB.step_text}), el('div', {class:'pg-track'}, el('div', {class:'pg-fill', style:`width:${JOB.progress}%`})),
+        el('button', {class:'btn-sec', textContent:'中止', onclick:()=>api('/api/stop',{})}));
+    } else {
+      runCard.append(nmInp, gSeg, el('button', {class:'btn-pri', textContent:'▶ GPU で熱流体計算を実行', onclick:async ()=>{
+        await api('/api/run', {profile_id:CUR_PID, name:SIM.name||prof.name, grid:SIM.grid, rpm:SIM.rpm, dirs:SIM.dirs, gpu_w:SIM.gpu_w, cpu_w:SIM.cpu_w, room:SIM.room, c1_modules:SIM.c1, custom_plates:SIM.custom});
+        toast('GPU計算を開始しました'); pollJob();
+      }}));
+    }
+    body.replaceChildren(
+      el('div', {class:'sec-card'}, el('h3', {textContent:'ファン向き・回転数 (プロファイル自動生成)'}), ...fanRows),
+      el('div', {class:'sec-card'}, el('h3', {}, '3Dプリント整流板', el('button', {class:'btn-sec', style:'height:24px', textContent:'＋ 自由板', onclick:()=>{
+        SIM.custom.push({x:-50,y:30,z:260,width:90,length:150,tilt_yz:18}); GL.setBaffles(CUR_PID, SIM.c1, SIM.custom); renderInspector();
+      }})), ...bafRows,
+      el('button', {class:'btn-sec', textContent:'⬇ 現在の整流板をSTL書き出し', onclick:async()=>{
+        try{ const r=await api('/api/export_stl',{profile_id:CUR_PID,c1_modules:SIM.c1,custom_plates:SIM.custom}); toast('STL保存: '+r.path); }catch(e){ toast(e.message); }
+      }})),
+      runCard
+    );
+  }
+}
+
+let lastJ = 'idle';
+async function pollJob() {
+  try {
+    JOB = await api('/api/job');
+    if (lastJ === 'run' && JOB.state === 'done' && JOB.saved) {
+      toast('計算完了！'); ITEMS = await api('/api/list');
+      const it = ITEMS.find(x => x.id === JOB.saved); if (it) await selectItem(it);
+      curTab = 'view'; [...$('insp-tabs').children].forEach(b=>b.classList.toggle('on',b.dataset.tab==='view'));
+    }
+    if (curTab === 'sim' && (JOB.state === 'run' || lastJ === 'run')) renderInspector();
+    lastJ = JOB.state;
+  } catch (e) {}
+  setTimeout(pollJob, JOB.state === 'run' ? 600 : 2500);
+}
+
+$('btn-theme').onclick = () => { document.documentElement.dataset.theme = document.documentElement.dataset.theme==='dark'?'light':'dark'; GL.redraw(); };
+$('btn-insp').onclick = () => { document.body.classList.toggle('no-insp'); $('btn-insp').classList.toggle('on', !document.body.classList.contains('no-insp')); };
+$('prof-sel').onchange = e => switchProfile(e.target.value);
+[...$('insp-tabs').children].forEach(b => b.onclick = () => { curTab=b.dataset.tab; [...$('insp-tabs').children].forEach(x=>x.classList.toggle('on',x===b)); renderInspector(); });
+$('cam-seg').append(...VIEWS.map(v => el('button', {type:'button', textContent:v[0], onclick:()=>{ cam.az=v[1]; cam.el=v[2]; GL.redraw(); }})));
+$('btn-play').onclick = () => { S.play=!S.play; $('btn-play').textContent=S.play?'⏸ 再生中':'▶ 停止中'; };
+$('btn-slice').onclick = () => { S.sliceAxis=S.sliceAxis?0:1; $('btn-slice').classList.toggle('on',S.sliceAxis>0); GL.redraw(); if(curTab==='view') renderInspector(); };
+$('btn-ab').onclick = () => { if (!PIN_ID||!CUR) return; const id=CUR.id===PIN_ID?(PREV_ID||ITEMS[0]?.id):PIN_ID; const it=ITEMS.find(x=>x.id===id); if(it) selectItem(it); };
+addEventListener('keydown', e => { if (e.target.tagName!=='INPUT' && e.code==='KeyB') $('btn-ab').click(); });
+
+(async () => {
+  GL = initGL();
+  [PROFILES, ITEMS] = await Promise.all([api('/api/profiles'), api('/api/list')]);
+  for (const [pid, p] of Object.entries(PROFILES)) $('prof-sel').append(el('option', {value:pid, textContent:p.name}));
+  const base = ITEMS.find(x => x.id.endsWith('20261224_100001.air')); if (base) PIN_ID = base.id;
+  await switchProfile('frame4500x_rtx5090_aio360', true);
+  const initIt = ITEMS.find(x => x.id.endsWith('20261224_100003.air')) || ITEMS[0];
+  if (initIt) await selectItem(initIt);
+  pollJob();
+})();
+})();
+</script>
+</body>
+</html>
