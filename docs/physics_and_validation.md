@@ -27,6 +27,9 @@ The time step is `dx / us`. `us` is at least 40 m/s and rises automatically for 
 | Closed diagonal wall | no flow | 0.15 m³/h |
 | Fan, free delivery / loaded | catalogue curve | 3 % / 12 % of Pmax |
 | Three complete PCs | heat / volume balance | 4 % / 3 % |
+| Time step halved (`us` 40 → 80, 4 mm) | PSU flow / GPU & coolant | 5 % / 0.9 °C |
+
+All 12 tests pass on NVIDIA RTX 5090 (Windows); core analytical solver tests and full-PC cross-checks also pass on AMD Radeon OpenCL iGPU (`OAF_DEVICE=AMD`, matching NVIDIA main temperatures within 0.04 °C).
 
 The balances only show that nothing is lost inside the calculation. They are not an error against a real PC.
 
@@ -54,7 +57,8 @@ Other settings, FRAME 4500X at 4 mm:
 
 | Change | GPU intake | GPU fins | Coolant |
 |---|---:|---:|---:|
-| time step halved (`us` 40 → 80) | +1.4 | +1.3 | +0.8 |
+| time step halved (`us` 40 → 80, `bc4=0`) | +0.5 | +0.6 | +0.2 |
+| time step refined further (`us` 80 → 120) | -0.0 | -0.2 | +0.2 |
 | room margin 60 → 200 mm | +0.7 | +0.8 | +0.7 |
 | simulated time 10 → 40 s | -0.2 | -0.2 | -0.0 |
 
@@ -68,13 +72,14 @@ Working rule for 4 mm and finer: **about ±1.5 °C for GPU intake, GPU fins and 
 - Not modelled: radiation between parts, the inside of the PSU and of drives, heat conduction through the motherboard, pump and coolant dynamics.
 - The noise figure is a fan-law index (50·log10 of rpm), not an acoustic calculation.
 
-To test the model on your PC, run each load for 15–20 minutes, change one thing (for example, turn the rear fan around), measure again, and compare with `scripts/compare_measurement.py`. One operating point is used to fit the chip-to-cooler resistance; only the other points count as evidence.
+To test the model on your PC, run each load for 15–20 minutes, change one thing (for example, turn the rear fan around), measure again, and compare with `scripts/compare_measurement.py` (see [docs/real_pc_calibration.md](./real_pc_calibration.md) for the step-by-step protocol and `--fit-ua` calibration). One operating point is used to fit the chip-to-cooler resistance; only the other points count as evidence.
 
 ## Corrections
 
-Results published before this version are superseded. The main causes were:
+Results published before v1.1 are superseded. The main causes were:
 
 1. Body forces (fan thrust, porous resistance, buoyancy) were applied at about half strength.
 2. On coarse grids glass, front panel and thin inner walls could be missing, and the PSU exhaust was blocked.
-3. The cooler conductance did not depend on fan speed, and heat loss through the panels was missing.
-4. The former "0.3 % error" was a heat balance of one run, not a comparison with measurements.
+3. The solid desk floor (`z = 0`) previously carried an open-boundary flag (`bc4 = 1`), creating an artificial sponge layer inside the under-case desk gap that made PSU intake flow shrink on finer time steps.
+4. The cooler conductance did not depend on fan speed, and heat loss through the panels was missing.
+5. The former "0.3 % error" was a heat balance of one run, not a comparison with measurements.

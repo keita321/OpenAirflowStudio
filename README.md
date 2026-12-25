@@ -58,8 +58,11 @@ FRAME 4500X、RTX 5090（500W）、Ryzen 9 9950X3D2（131W）、2.5mm格子。�
 # 1. 依存ライブラリをインストール（NumPy と SciPy のみ！）
 pip install -r requirements.txt
 
-# 2. ソルバーをビルド（OpenCL対応GPU用。OpenCL SDKは不要。動作確認は NVIDIA RTX 5090 / Windows）
+# 2. ソルバーをビルド（OpenCL対応GPU用。OpenCL SDKは不要。NVIDIA RTX 5090 / AMD Radeon GPU・Windows で動作確認済み）
 python solver/build.py
+
+# 使用するOpenCLデバイスを指定したい場合（任意）
+# OAF_DEVICE=AMD python scripts/run_benchmark.py ...
 
 # 3. 3Dアプリを起動
 python studio/server.py
@@ -75,10 +78,10 @@ python scripts/run_benchmark.py --profile profiles/atx_mesh_aircooled.json --dx 
 
 ### 計算を自分で確かめる
 ```bash
-python tests/run_tests.py                                                # 理論解、ファン特性、収支などの自動テスト
+python tests/run_tests.py                                                # 理論解、ファン特性、時間刻み安定性、収支など全12項目の自動テスト
 python scripts/fan_bench.py                                              # 仮想試験機でファンの特性曲線を確認
 python scripts/convergence.py --profile profiles/my_custom_pc.json       # 格子の細かさによる差
-python scripts/compare_measurement.py --profile profiles/my_custom_pc.json --measured my_measurement.json   # 実測と比較
+python scripts/compare_measurement.py --profile profiles/my_custom_pc.json --measured my_measurement.json --fit-ua  # 実測比較・ua較正（手順: docs/real_pc_calibration.md）
 ```
 
 ---

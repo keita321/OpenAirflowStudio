@@ -224,7 +224,7 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
     o = [b[0] for b in box]
     n = [int(round((b[1] - b[0]) / dx)) + 2 for b in box]
     X, Y, Z = [centers(n[i], dx, o[i]) for i in range(3)]
-    c = Case(*n, dx * 1e-3, us=us or auto_us(profile, rpm_overrides), Cs=0.17, gb=0.0334, rho=rho, heat=1, sponge=5)
+    c = Case(*n, dx * 1e-3, us=us or auto_us(profile, rpm_overrides), Cs=0.17, gb=0.0334, rho=rho, bc=(1, 1, 1, 1, 0, 1), heat=1, sponge=5)
     x, y, z = np.meshgrid(Z, Y, X, indexing="ij")[::-1]
     d = dx * 1e-3
 

@@ -398,10 +398,10 @@ function initGL() {
       if (q[2] > 10) e.style.transform = `translate(${(q[0]/q[2]*.5+.5)*cv.clientWidth}px,${(.5-q[1]/q[2]*.5)*cv.clientHeight}px) translate(-50%,-50%)`;
     }
   }
-  let last = 0;
+  let last = 0, lastMove = 0; // while the solver runs, particles move at 10 fps so the GPU is left to it
   (function loop(t) {
     const dt = Math.min(.05, (t-last)/1000||.016); last = t;
-    if (fld) { if (dirty) { resetP(); dirty=false; need=true; } if (S.play && S.n>0) { const s=dt*S.slow, k=Math.max(1,Math.ceil(s/.0025)); for(let i=0;i<k;i++) move(s/k); need=true; } }
+    if (fld) { if (dirty) { resetP(); dirty=false; need=true; } if (S.play && S.n>0 && (JOB.state!=='run' || t-lastMove>=100)) { lastMove=t; const s=dt*S.slow, k=Math.max(1,Math.ceil(s/.0025)); for(let i=0;i<k;i++) move(s/k); need=true; } }
     if (need) { draw(); need = false; }
     requestAnimationFrame(loop);
   })(0);

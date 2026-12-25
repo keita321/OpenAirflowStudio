@@ -180,26 +180,42 @@ int main(int ac, char** av) {
     for (int k = 1; k <= 3; k++) h_hq[WALL0 + k - 1] = (float)(k * wall_U / dx / (rho0 * 1006.0) * dt * msub);
     for (int i = 0; i < nh; i++) { hxW_f[i] = (float)hxW_d[i]; hxV_f[i] = (float)hxV_d[i]; }
 
-    // OpenCL setup (prefer NVIDIA)
+    // OpenCL setup. Default: NVIDIA, then any discrete GPU, then an integrated one.
+    // OAF_DEVICE=<part of the device name> picks a device by hand (this also allows CPU devices).
+    const char* want = getenv("OAF_DEVICE");
+    if (want && !*want) want = nullptr;
+    auto lower = [](std::string t) { for (char& ch : t) if (ch >= 'A' && ch <= 'Z') ch += 32; return t; };
     cl_uint nplat = 0;
     cl_chk(clGetPlatformIDs(0, nullptr, &nplat), "clGetPlatformIDs");
     std::vector<cl_platform_id> plats(nplat);
     cl_chk(clGetPlatformIDs(nplat, plats.data(), nullptr), "clGetPlatformIDs2");
     cl_device_id dev = nullptr;
+    char dname[256] = {0};
+    int best = 0;
+    std::string found;
     for (auto pl : plats) {
         char pname[256] = {0};
         clGetPlatformInfo(pl, CL_PLATFORM_NAME, 256, pname, nullptr);
         cl_uint nd = 0;
-        if (clGetDeviceIDs(pl, CL_DEVICE_TYPE_GPU, 0, nullptr, &nd) == CL_SUCCESS && nd > 0) {
-            std::vector<cl_device_id> ds(nd);
-            clGetDeviceIDs(pl, CL_DEVICE_TYPE_GPU, nd, ds.data(), nullptr);
-            if (strstr(pname, "NVIDIA") || strstr(pname, "CUDA")) { dev = ds[0]; break; }
-            if (!dev) dev = ds[0];
+        if (clGetDeviceIDs(pl, CL_DEVICE_TYPE_ALL, 0, nullptr, &nd) != CL_SUCCESS || nd == 0) continue;
+        std::vector<cl_device_id> ds(nd);
+        clGetDeviceIDs(pl, CL_DEVICE_TYPE_ALL, nd, ds.data(), nullptr);
+        for (auto d : ds) {
+            char nm[256] = {0};
+            cl_bitfield type = 0; cl_uint shared = 0;
+            clGetDeviceInfo(d, CL_DEVICE_NAME, 256, nm, nullptr);
+            clGetDeviceInfo(d, CL_DEVICE_TYPE, sizeof(type), &type, nullptr);
+            clGetDeviceInfo(d, CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof(shared), &shared, nullptr);
+            found += std::string("  ") + nm + " (" + pname + ")\n";
+            int score = (type & CL_DEVICE_TYPE_GPU) ? (strstr(pname, "NVIDIA") ? 3 : shared ? 1 : 2) : 0;
+            if (want) score = lower(std::string(nm) + " " + pname).find(lower(want)) != std::string::npos ? score + 1 : 0;
+            if (score > best) { best = score; dev = d; memcpy(dname, nm, sizeof(dname)); }
         }
     }
-    if (!dev) { fprintf(stderr, "No GPU found\n"); return 1; }
-    char dname[256] = {0};
-    clGetDeviceInfo(dev, CL_DEVICE_NAME, 256, dname, nullptr);
+    if (!dev) {
+        fprintf(stderr, "No %s found. OpenCL devices:\n%s", want ? "device matching OAF_DEVICE" : "GPU", found.c_str());
+        return 1;
+    }
 
     cl_int err = 0;
     cl_context ctx = clCreateContext(nullptr, 1, &dev, nullptr, nullptr, &err); cl_chk(err, "ctx");

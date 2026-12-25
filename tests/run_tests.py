@@ -167,6 +167,18 @@ def test_slower_gpu_fans_reduce_ua():
     assert b["UA_gpu"] < 0.85 * a["UA_gpu"], f"UA {a['UA_gpu']:.0f} -> {b['UA_gpu']:.0f}"
 
 
+def test_timestep_refinement_preserves_psu_flow_and_temps():
+    """Halving dt (us 40 -> 80) on the 4 mm working grid must keep PSU flow and key temperatures stable."""
+    prof = PROFILES["frame4500x_rtx5090_aio360"]
+    c, *_ = pe.build_from_profile(prof, dx=4.0)
+    assert c.hd[8] == 0, "bottom desk plane (z=0) is solid and must have bc4=0 (no bottom sponge)"
+    a, _ = pe.simulate(prof, dx=4.0, seconds=6.0, tag="unit_dt40", us=40.0)
+    b, _ = pe.simulate(prof, dx=4.0, seconds=6.0, tag="unit_dt80", us=80.0)
+    assert abs(b["Q_psu"] / a["Q_psu"] - 1.0) < 0.05, f"Q_psu shifted {a['Q_psu']:.2f} -> {b['Q_psu']:.2f}"
+    for k in ("Tin_gpu", "Thx_gpu", "Thx_rad"):
+        assert abs(b[k] - a[k]) < 0.9, f"{k} shifted {a[k]:.2f} -> {b[k]:.2f} C on dt/2"
+
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in list(globals().items()) if k.startswith("test_")]
     if "--cpu" in sys.argv:

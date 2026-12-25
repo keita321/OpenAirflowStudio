@@ -33,7 +33,10 @@ typedef cl_bitfield cl_device_type;
 #define CL_TRUE                   1
 #define CL_DEVICE_TYPE_GPU        (1u << 2)
 #define CL_PLATFORM_NAME          0x0902
+#define CL_DEVICE_TYPE_ALL        0xFFFFFFFFu
+#define CL_DEVICE_TYPE            0x1000
 #define CL_DEVICE_NAME            0x102B
+#define CL_DEVICE_HOST_UNIFIED_MEMORY 0x1035
 #define CL_PROGRAM_BUILD_LOG      0x1183
 #define CL_MEM_READ_WRITE         (1u << 0)
 #define CL_MEM_READ_ONLY          (1u << 2)
