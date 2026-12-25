@@ -1,6 +1,6 @@
 """Self-checks for the geometry builder, 2-manifold STL engine, and GPU thermal-fluid solver.
 
-  python tests/run_tests.py          geometry + STL + physics (18 tests, needs the built solver)
+  python tests/run_tests.py          geometry + STL + physics (20 tests, needs the built solver)
   python tests/run_tests.py --cpu    geometry + STL only (no GPU required)
 """
 import copy, sys, tempfile, traceback
@@ -315,6 +315,66 @@ def test_timestep_refinement_preserves_psu_flow_and_temps():
     assert abs(b["Q_psu"] / a["Q_psu"] - 1.0) < 0.05, f"Q_psu shifted {a['Q_psu']:.2f} -> {b['Q_psu']:.2f}"
     for k in ("Tin_gpu", "Thx_gpu", "Thx_rad"):
         assert abs(b[k] - a[k]) < 0.9, f"{k} shifted {a[k]:.2f} -> {b[k]:.2f} C on dt/2"
+
+
+def test_narrow_channel_trt_wall_accuracy_and_les_damping():
+    """v1.3 Hybrid Regularized-TRT (Lambda=3/16) must remove tau-dependent wall-slip drift (<0.2%)
+    on an 8-cell channel across us=15..45, and Van Driest wall damping must hold Cs=0.17 drag error <0.8%."""
+    n, dx, nu = 8, 1e-3, 6.0e-3
+    H, g, L = n * dx, 120.0, 8 * dx
+    y = (np.arange(n) + 0.5) * dx
+    exact = g / (2.0 * nu) * y * (H - y)
+    umean = {}
+    for us in (15.0, 45.0):
+        c = pe.Case(8, 8, n + 2, dx, us=us, nu=nu, Cs=0.0, gb=0.0, heat=0, bc=(2, 2, 2, 2, 1, 1), sponge=0)
+        c.fl[0] = c.fl[-1] = 1
+        c.fans.append((1e9, g * pe.RHO_DEFAULT * L, 0.0, 0.0, 1.0, L, 0.0, 0.0, 4.0, 4.0, 4.0, 1.0, 0.0, 0.0, -1))
+        c.zn[c.fl == 0] = c.zone(fan=0)
+        r = _solve(c, 1.5, tag=f"unit_trt_{int(us)}")
+        u = r["u"][0][1:-1, 4, 4]
+        l2 = float(np.sqrt(np.mean((u - exact) ** 2)) / np.sqrt(np.mean(exact ** 2)))
+        assert l2 < 0.005, f"narrow TRT us={us}: L2 error {100*l2:.3f}% >= 0.5%"
+        umean[int(us)] = float(u.mean())
+    drift = abs(umean[45] - umean[15]) / umean[45]
+    assert drift < 0.002, f"viscosity wall-slip drift {100*drift:.3f}% >= 0.2%"
+
+    # Wall-bounded Cs=0.17 laminar duct (Van Driest damping protects viscous sublayer)
+    n2, nu2, g2 = 12, 1.5e-3, 120.0
+    H2 = n2 * dx
+    y2 = (np.arange(n2) + 0.5) * dx
+    exact2 = g2 / (2.0 * nu2) * y2 * (H2 - y2)
+    c2 = pe.Case(8, 8, n2 + 2, dx, us=40.0, nu=nu2, Cs=0.17, gb=0.0, heat=0, bc=(2, 2, 2, 2, 1, 1), sponge=0)
+    c2.fl[0] = c2.fl[-1] = 1
+    c2.fans.append((1e9, g2 * pe.RHO_DEFAULT * L, 0.0, 0.0, 1.0, L, 0.0, 0.0, 4.0, 4.0, 4.0, 1.0, 0.0, 0.0, -1))
+    c2.zn[c2.fl == 0] = c2.zone(fan=0)
+    r2 = _solve(c2, 2.0, tag="unit_vd_les")
+    u2 = r2["u"][0][1:-1, 4, 4]
+    l2_les = float(np.sqrt(np.mean((u2 - exact2) ** 2)) / np.sqrt(np.mean(exact2 ** 2)))
+    assert l2_les < 0.008, f"wall-damped LES L2 error {100*l2_les:.3f}% >= 0.8%"
+
+
+def test_thermal_plume_koren_tvd_monotonicity_and_sharpness():
+    """v1.3 3rd-order Koren TVD thermal advection must keep sharp plumes strictly monotone
+    (min_T >= -1e-4), sharper than 850 K/m downstream, and within 2.5% calorimetric closure."""
+    nx, ny, nz, dx = 8, 12, 72, 5e-3
+    c = pe.Case(nx, ny, nz, dx, us=40.0, Cs=0.17, gb=0.0, heat=1, bc=(2, 2, 2, 2, 1, 1), sponge=5)
+    c.zn[34] = c.zone(K=(0, 0, 4.0))
+    c.fans.append((1e9, 10.0, 0.0, 0.0, 1.0, 6 * dx, 0.0, 0.0, 4, 6, 15, 0, 0, 1.0, -1))
+    c.zn[12:18] = c.zone(fan=0)
+    hx_mask = np.zeros(c.sh, dtype=bool)
+    hx_mask[24:32, 1:ny // 2, 1:-1] = True
+    W, UA = 20.0, 3.0
+    c.exch(hx_mask, W, UA / (hx_mask.sum() * dx ** 3), u_ref=0.0)
+    r = _solve(c, 2.5, tag="unit_koren_tvd", avg=0.5)
+    T = np.asarray(r["T"], dtype=np.float64)
+    assert float(T.min()) >= -1e-4, f"TVD undershoot detected: min(T)={T.min():.6f}"
+    max_grad = float(np.abs(np.diff(T[56, 1:-1, 1:-1], axis=0)).max() / dx)
+    assert max_grad > 850.0, f"thermal front too smeared: {max_grad:.1f} K/m <= 850 K/m"
+    area = (nx - 2) * (ny - 2) * dx * dx
+    uz_out = float(r["u"][2][50:60, 1:-1, 1:-1].mean())
+    dt_exact = W / (pe.RHO_DEFAULT * area * uz_out * pe.CP_AIR)
+    dt_out = float(T[50:60, 1:-1, 1:-1].mean()) - float(T[2:6, 1:-1, 1:-1].mean())
+    assert abs(dt_out / dt_exact - 1.0) < 0.025, f"plume calorimetry {dt_out:.3f} vs {dt_exact:.3f}"
 
 
 if __name__ == "__main__":

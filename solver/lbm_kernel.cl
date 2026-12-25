@@ -1,7 +1,7 @@
-// Ultra-fast Zero-Sync GPU Thermal-Fluid LBM Solver (OpenCL C)
-// D3Q19 Regularized LBM + Smagorinsky LES + Actuator-Disk Fans (P-Q + Rankine-Core Swirl)
-// + Anisotropic Porous Media + Boussinesq Buoyancy + Mass-Consistent Van Leer TVD Energy
-// + Unconditionally-Positive Semi-Implicit Velocity-Dependent Heat Exchangers & Wall Loss
+// Ultra-fast Zero-Sync GPU Thermal-Fluid LBM Solver v1.3 (OpenCL C)
+// D3Q19 Regularized-TRT (Lambda=3/16) LBM + Wall-Damped Van Driest Smagorinsky LES
+// + Actuator-Disk Fans (P-Q + Rankine-Core Swirl) + Anisotropic Porous Media + Boussinesq Buoyancy
+// + Mass-Consistent 3rd-Order Koren TVD Energy + Semi-Implicit Velocity-Dependent HX & Wall Loss
 
 #define Q 19
 
@@ -87,8 +87,42 @@ __kernel void init_fields(
             }
             if (blocked) mask |= (1u << i);
         }
+        // Wall-distance (cells to nearest solid) packed into the unused upper bits 20..22 of
+        // lm[c]; consumed by lbm_step for Van Driest-style LES damping near walls.
+        uint dw = 4u;
+        if ((mask & 0x7Eu) != 0u) {
+            dw = 1u;
+        } else {
+            int x2m = max(0, x - 2), x2p = min(nx - 1, x + 2);
+            int y2m = max(0, y - 2), y2p = min(ny - 1, y + 2);
+            int z2m = max(0, z - 2), z2p = min(nz - 1, z + 2);
+            int hit2 = ((mask & 0x7FF80u) != 0u);
+            hit2 |= (fl[id3(x2m, y, z, nx, ny)] == 1);
+            hit2 |= (fl[id3(x2p, y, z, nx, ny)] == 1);
+            hit2 |= (fl[id3(x, y2m, z, nx, ny)] == 1);
+            hit2 |= (fl[id3(x, y2p, z, nx, ny)] == 1);
+            hit2 |= (fl[id3(x, y, z2m, nx, ny)] == 1);
+            hit2 |= (fl[id3(x, y, z2p, nx, ny)] == 1);
+            if (hit2) {
+                dw = 2u;
+            } else {
+                int x3m = max(0, x - 3), x3p = min(nx - 1, x + 3);
+                int y3m = max(0, y - 3), y3p = min(ny - 1, y + 3);
+                int z3m = max(0, z - 3), z3p = min(nz - 1, z + 3);
+                int hit3 = 0;
+                hit3 |= (fl[id3(x3m, y, z, nx, ny)] == 1);
+                hit3 |= (fl[id3(x3p, y, z, nx, ny)] == 1);
+                hit3 |= (fl[id3(x, y3m, z, nx, ny)] == 1);
+                hit3 |= (fl[id3(x, y3p, z, nx, ny)] == 1);
+                hit3 |= (fl[id3(x, y, z3m, nx, ny)] == 1);
+                hit3 |= (fl[id3(x, y, z3p, nx, ny)] == 1);
+                if (hit3) dw = 3u;
+            }
+        }
+        lm[c] = mask | (dw << 20);
+    } else {
+        lm[c] = mask;
     }
-    lm[c] = mask;
     nt[c] = 0.0f;
 
     float a = 0.0f, b = 0.0f, d = 0.0f;
@@ -227,12 +261,31 @@ __kernel void lbm_step(
     pyz -= r * vy * vz - 0.5f * (vy * fz + vz * fy);
 
     float qq = sqrt(pxx*pxx + pyy*pyy + pzz*pzz + 2.0f*(pxy*pxy + pxz*pxz + pyz*pyz));
-    float tt = 0.5f * (sqrt(t0f * t0f + cs18 * qq * ir) - t0f);
+    // Exact dimensionless Van Driest wall damping (A+ = 26): computes local y+ = y_w * sqrt(|S| / nu0)
+    // so true viscous sublayers (y+ < 5) are completely undamped by Smagorinsky, while high-Re turbulent
+    // wall impingement zones (y+ > 30, e.g. fan shrouds and baffles) retain full LES stability.
+    uint dw = (m >> 20) & 7u;
+    float fd = 1.0f;
+    if (dw >= 1u && dw < 4u) {
+        float nu0 = fmax((t0f - 0.5f) * (1.0f / 3.0f), 1e-6f);
+        float smag = 1.5f * qq * ir / fmax(t0f, 0.5f);
+        float yplus = ((float)dw - 0.5f) * sqrt(smag / nu0);
+        fd = 1.0f - exp(-yplus * (1.0f / 26.0f));
+    }
+    float cs18_w = cs18 * (fd * fd);
+    float tt = 0.5f * (sqrt(t0f * t0f + cs18_w * qq * ir) - t0f);
     float nut = fmin(tt * (1.0f / 3.0f), 0.03f);
     float tau = t0f + tt + sp;
     float om = 1.0f / tau;
     float k1 = 4.5f * (1.0f - om);
     float k2 = 0.5f;
+    // Hybrid Regularized-TRT: exact Ginzburg Lambda = 3/16 for viscous/laminar wall accuracy
+    // (dtau >= 0.03), smoothly blending to pure Regularized LBM (k_odd -> 0) in high-Re turbulent
+    // air (dtau << 0.01) to eliminate odd-mode ringing behind fans and porous screens.
+    float dtau = fmax(tau - 0.5f, 1e-4f);
+    float om_odd = clamp(1.0f / (0.5f + 0.1875f / dtau), 0.65f, 1.92f);
+    float trt_w = clamp((dtau - 0.005f) / 0.025f, 0.0f, 1.0f);
+    float k_odd = (1.0f - om_odd) * trt_w * fmax(0.0f, 1.0f - sp * 6.0f);
 
     float tr = (pxx + pyy + pzz) * (1.0f / 3.0f);
     pxx -= tr; pyy -= tr; pzz -= tr;
@@ -240,26 +293,27 @@ __kernel void lbm_step(
     float uf = 3.0f * (vx * fx + vy * fy + vz * fz);
 
     dst[0L * P + c] = wt[0] * (r * (1.0f - us2) - k2 * uf);
-    #define WR_EQ(i, cu, cf, H) { float e_ = 3.0f * (cu); dst[(long)(i) * P + c] = wt[i] * (r * (1.0f + e_ + 0.5f * e_ * e_ - us2) + k1 * (H) + k2 * (3.0f * (cf) * (1.0f + e_) - uf)); }
-    WR_EQ(1,  vx,     fx,      pxx)
-    WR_EQ(2, -vx,    -fx,      pxx)
-    WR_EQ(3,  vy,     fy,      pyy)
-    WR_EQ(4, -vy,    -fy,      pyy)
-    WR_EQ(5,  vz,     fz,      pzz)
-    WR_EQ(6, -vz,    -fz,      pzz)
-    WR_EQ(7,  vx+vy,  fx+fy,   pxx+pyy+2.0f*pxy)
-    WR_EQ(8, -vx-vy, -fx-fy,   pxx+pyy+2.0f*pxy)
-    WR_EQ(9,  vx-vy,  fx-fy,   pxx+pyy-2.0f*pxy)
-    WR_EQ(10, vy-vx,  fy-fx,   pxx+pyy-2.0f*pxy)
-    WR_EQ(11, vx+vz,  fx+fz,   pxx+pzz+2.0f*pxz)
-    WR_EQ(12,-vx-vz, -fx-fz,   pxx+pzz+2.0f*pxz)
-    WR_EQ(13, vx-vz,  fx-fz,   pxx+pzz-2.0f*pxz)
-    WR_EQ(14, vz-vx,  fz-fx,   pxx+pzz-2.0f*pxz)
-    WR_EQ(15, vy+vz,  fy+fz,   pyy+pzz+2.0f*pyz)
-    WR_EQ(16,-vy-vz, -fy-fz,   pyy+pzz+2.0f*pyz)
-    WR_EQ(17, vy-vz,  fy-fz,   pyy+pzz-2.0f*pyz)
-    WR_EQ(18, vz-vy,  fz-fy,   pyy+pzz-2.0f*pyz)
-    #undef WR_EQ
+    // Paired opposite-link write: even (hydrodynamic) part is exact, odd (ghost) mode gets
+    // an independent TRT relaxation with Lambda = 3/16 -> wall-slip / bounce-back accuracy.
+    #define WR_PAIR(i, j, cu, cf, H) { \
+        float e_ = 3.0f * (cu); \
+        float ev_ = r * (1.0f + 0.5f * e_ * e_ - us2) + k1 * (H) + k2 * (3.0f * (cf) * e_ - uf); \
+        float od_ = r * e_ + k2 * (3.0f * (cf)); \
+        float f_odd_ = 0.5f * (g[i] - g[j]) - wt[i] * (3.0f * r * (cu) - 1.5f * (cf)); \
+        float add_ = k_odd * f_odd_; \
+        dst[(long)(i) * P + c] = wt[i] * (ev_ + od_) + add_; \
+        dst[(long)(j) * P + c] = wt[i] * (ev_ - od_) - add_; \
+    }
+    WR_PAIR(1,  2,  vx,    fx,    pxx)
+    WR_PAIR(3,  4,  vy,    fy,    pyy)
+    WR_PAIR(5,  6,  vz,    fz,    pzz)
+    WR_PAIR(7,  8,  vx+vy, fx+fy, pxx+pyy+2.0f*pxy)
+    WR_PAIR(9,  10, vx-vy, fx-fy, pxx+pyy-2.0f*pxy)
+    WR_PAIR(11, 12, vx+vz, fx+fz, pxx+pzz+2.0f*pxz)
+    WR_PAIR(13, 14, vx-vz, fx-fz, pxx+pzz-2.0f*pxz)
+    WR_PAIR(15, 16, vy+vz, fy+fz, pyy+pzz+2.0f*pyz)
+    WR_PAIR(17, 18, vy-vz, fy-fz, pyy+pzz-2.0f*pyz)
+    #undef WR_PAIR
 
     if (mac) {
         ux[c] = vx; uy[c] = vy; uz[c] = vz;
@@ -478,11 +532,15 @@ __kernel void update_hx_gpu(
     }
 }
 
-inline float van_leer(float a, float b, float c) {
+inline float koren_tvd(float a, float b, float c) {
     float r1 = b - a;
     float r2 = c - b;
-    float p = r1 * r2;
-    return (p > 0.0f) ? (b + p / (r1 + r2)) : b;
+    if (r1 * r2 <= 0.0f) return b;
+    // Exact 3rd-order finite-volume Koren TVD limiter:
+    // smooth limit = b + (r1 + 2*r2)/6 = (-a + 5*b + 2*c)/6, Sweby TVD clamped by min(|r1|, |r2|).
+    float ar1 = fabs(r1), ar2 = fabs(r2);
+    float delta = fmin(ar1, fmin((ar1 + 2.0f * ar2) * (1.0f / 6.0f), ar2));
+    return b + copysign(delta, r2);
 }
 
 __kernel void temp_step(
@@ -531,11 +589,11 @@ __kernel void temp_step(
             } else if (uf > 0.0f) { \
                 long p_ = c - (o); \
                 float tm = fl[p_] ? tc : T[p_]; \
-                tf = van_leer(tm, tc, tn); \
+                tf = koren_tvd(tm, tc, tn); \
             } else { \
                 long p_ = n_ + (o); \
                 float tm = fl[p_] ? tn : T[p_]; \
-                tf = van_leer(tm, tn, tc); \
+                tf = koren_tvd(tm, tn, tc); \
             } \
             float al = al0 + 0.5f * (ntc + nt[n_]) * (1.0f / 0.85f); \
             adv_sum += uf * (tf - tc); \

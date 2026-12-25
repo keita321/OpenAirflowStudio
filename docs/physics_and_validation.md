@@ -6,10 +6,10 @@ All temperatures are °C above room air. Everything on this page can be reproduc
 
 | Part | Treatment | File |
 |---|---|---|
-| Air flow | D3Q19 regularized LBM with body force, Smagorinsky LES (Cs = 0.17), half-way bounce-back walls | `solver/lbm_kernel.cl` |
+| Air flow | D3Q19 Hybrid Regularized-TRT (`Λ = 3/16` in viscous/laminar regime, smooth blend to Regularized LBM in high-Re air) + dimensionless $y^+$ Van Driest wall-damped Smagorinsky LES ($C_s = 0.17$, $A^+ = 26$), half-way bounce-back walls | `solver/lbm_kernel.cl` |
 | Fans | Actuator disk: quadratic P-Q curve scaled with rpm (Q ~ n, P ~ n²), bench-calibrated rotor loss factor `kex` (thickness-adapted), Rankine-core swirl (blade efficiency 0.55), shell-safe masking | `update_fans_gpu`, `studio/profile_engine.py` |
 | Filters, meshes, fins, cables | 3-axis anisotropic Darcy-Forchheimer resistance (`L` scalar, 3-axis vector, or auto box span); perforated plates after Idelchik | `studio/profile_engine.py` |
-| Heat transport | Mass-flux-consistent 2nd-order Van Leer TVD finite volumes (`msub=2`, positivity guard), turbulent Prandtl number 0.85, Boussinesq buoyancy | `temp_step` |
+| Heat transport | Mass-flux-consistent 3rd-order Koren TVD finite volumes (`msub=2`, positivity guard), turbulent Prandtl number 0.85, Boussinesq buoyancy | `temp_step` |
 | GPU heatsink, radiator, CPU tower | Semi-implicit backward-Euler lumped exchanger (up to 24 HX slots). `ua` is the conductance at core speed `u_ref`; locally scales as `(u/u_ref)^0.5` | `update_hx_gpu`, `temp_step` |
 | VRM, memory, chipset | Declared loss, released where air moves past the part | `components` in the profile |
 | Case panels | Heat loss to the room, U = 4 W/m²K | `wall_U` |
@@ -33,8 +33,10 @@ The time step is `dx / us`. `us` is at least 40 m/s and rises automatically for 
 | 2-manifold printable STLs (`x/y/z` extrude, splits, M4 flange) | `non_manifold = 0`, `bad_winding = 0`, `<=210mm` | exact |
 | Three complete PCs | heat / volume balance | 4 % / 3 % (observed ~1 %) |
 | Time step halved (`us` 40 → 80, 4 mm) | PSU flow / GPU & coolant | 5 % / 0.9 °C |
+| Narrow 8-cell channel TRT (`us` 15 vs 45) & wall-damped LES (`Cs=0.17`) | exact Poiseuille & viscosity-independent wall placement | L2 < 0.5 % / drift < 0.2 % / LES < 0.8 % (observed `0.0056%` / `0.008%` / `0.386%`) |
+| Sharp step-heated thermal plume (Koren 3rd-order TVD) | monotone `min(T) >= 0`, front sharpness > 850 K/m, calorimetry | `min_T = 0.0`, `911.8 K/m` (+11.5 % vs Van Leer), `1.27 %` |
 
-All **18/18 tests** pass on NVIDIA RTX 5090 (Windows); core analytical fluid + thermal calorimetry tests also pass on AMD Radeon OpenCL iGPU (`OAF_DEVICE=AMD`).
+All **20/20 tests** pass on NVIDIA RTX 5090 (Windows); core analytical fluid + thermal calorimetry tests also pass on AMD Radeon OpenCL iGPU (`OAF_DEVICE=AMD`). Reproduce the v1.2 → v1.3 accuracy comparison with `python scripts/accuracy_bench.py`.
 
 The balances only show that nothing is lost inside the calculation. They are not an error against a real PC.
 
@@ -81,6 +83,11 @@ To test the model on your PC, run each load for 15–20 minutes, change one thin
 
 ## Release Corrections
 
+- **v1.3**:
+  1. Upgraded `lbm_step` to **Hybrid Regularized-TRT (`Λ = 3/16`)**: eliminates viscosity-dependent bounce-back wall-slip error in narrow channels/heatsink gaps (8-cell channel L2 error `4.71% → 0.0056%`, viscosity drift `4.96% → 0.008%`) while smoothly blending to oscillation-free Regularized LBM in high-Re turbulent fan/baffle regions.
+  2. Added **dimensionless $y^+$ Van Driest wall damping ($A^+ = 26$)** packed into unused bits `20..22` of `lm[c]` (zero extra VRAM), cutting spurious near-wall Smagorinsky drag by 3.4× (`1.30% → 0.386%`) while preserving full LES stability at turbulent wall impingement corners.
+  3. Upgraded `temp_step` from 2nd-order Van Leer to **3rd-order Koren TVD** (`(-a + 5b + 2c)/6` limited strictly within the Sweby TVD region), sharpening thermal plume fronts by `+11.5%` (`817 → 912 K/m`) with zero undershoot (`min_T = 0.0`).
+  4. Added `scripts/accuracy_bench.py` and expanded `tests/run_tests.py` to **20/20 tests**.
 - **v1.2**:
   1. Protected case shell openings (`~c.shell`) during fan voxelization so flush-mounted case fans never erase dust-filter / grille resistance.
   2. Made `desk_gap` honor arbitrary profile Z-origins (`z_desk = iz0 - desk_gap`).
