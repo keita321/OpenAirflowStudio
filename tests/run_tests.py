@@ -24,6 +24,7 @@ CPU_TESTS = {
     "test_flush_wall_mounted_fans_preserve_panel_filters",
     "test_coordinate_origin_invariance_and_desk_gap",
     "test_baffle_stls_are_2manifold_split_and_support_all_axes",
+    "test_grid_pitch_resilience_custom_profiles",
 }
 
 
@@ -165,6 +166,57 @@ def test_baffle_stls_are_2manifold_split_and_support_all_axes():
             tris[i] = np.frombuffer(raw, dtype="<f4", count=9, offset=off + 12).reshape(3, 3)
         m = sb.check_manifold(tris)
         assert m["non_manifold"] == 0 and m["bad_winding"] == 0 and m["volume_cm3"] > 0, f"shipped {sf.name}: {m}"
+
+
+def test_grid_pitch_resilience_custom_profiles():
+    """Issue #1 & grid-pitch resilience: zero missing shell walls at dx=5..6mm, panel-offset openings,
+    thin porous zones, thin probes, tight ITX components, curved-corner inner mask, and flush baffles."""
+    # 1. Zero non-opening air cells on every shell panel across dx=3..6mm
+    for name, prof in PROFILES.items():
+        for dx in (6.0, 5.0, 4.0, 3.0):
+            c, X, Y, Z, I, *_ = pe.build_from_profile(prof, dx=dx)
+            op_union = np.zeros(c.sh, bool)
+            for _, _, _, m in I["openings"]:
+                op_union |= m
+            holes = int((c.shell & ~op_union & (c.fl == 0)).sum())
+            assert holes == 0, f"{name} dx={dx}: {holes} missing non-opening shell wall cells"
+
+    # 2. Custom profile edge cases on dx=5.0 and dx=6.0:
+    #    - opening `at` offset by 1.5mm (e.g. outer panel thickness)
+    #    - thin 3mm porous mesh (< dx)
+    #    - thin 4mm probe box (< dx)
+    #    - flush baffle touching interior wall x = ix0
+    for dx in (5.0, 6.0):
+        q = copy.deepcopy(PROFILES["atx_mesh_aircooled"])
+        q["openings"][0]["at"] -= 1.5
+        q["porous_zones"].append({
+            "name": "thin_screen", "box": [-60, 60, -100, -97, 120, 260],
+            "K": [0, 3.0, 0], "D": [0, 0, 0], "L": "auto", "clear_solid": True,
+        })
+        q["probes"]["thin_probe"] = [-40, -36, 0, 4, 200, 204]
+        baffles = [{"type": "box", "box": [q["interior"]["x"][0], q["interior"]["x"][0] + 2.8, -50, 50, 150, 250]}]
+        c, X, Y, Z, I, F, hx_meta, total_W, urpm, udir = pe.build_from_profile(q, dx=dx, baffles=baffles)
+        assert not I["warnings"], f"custom dx={dx}: unexpected warnings {I['warnings']}"
+        assert I["thin_screen"].any(), f"custom dx={dx}: thin 3mm porous zone vanished"
+        assert I["baffle"].any(), f"custom dx={dx}: flush baffle vanished"
+        # Verify thin probe evaluates non-zero on uniform T=12.5 field
+        fake_r = {
+            "T": np.full(c.sh, 12.5, dtype=np.float32),
+            "Q": np.zeros(32), "ho": 0.0, "vin": 1.0, "vout": 1.0,
+            "hxT": np.zeros(24), "hxUA": np.zeros(24),
+        }
+        o = pe.analyze_profile(q, fake_r, c, X, Y, Z, I, F, hx_meta, total_W, urpm, udir)
+        assert abs(o["T_thin_probe"] - 12.5) < 1e-4, f"custom dx={dx}: thin probe returned {o['T_thin_probe']}"
+        assert abs(o["Tcase_avg"] - 12.5) < 1e-4, f"custom dx={dx}: Tcase_avg returned {o['Tcase_avg']}"
+
+    # 3. Curved-corner inner mask excludes exterior corner cells
+    p_curv = PROFILES["frame4500x_rtx5090_aio360"]
+    c, X, Y, Z, I, *_ = pe.build_from_profile(p_curv, dx=5.0)
+    x, y, _ = np.meshgrid(Z, Y, X, indexing="ij")[::-1]
+    cx_c = p_curv["interior"]["x"][0] + p_curv["front_corner_radius"]
+    cy_c = p_curv["interior"]["y"][0] + p_curv["front_corner_radius"]
+    out_corner = (x < cx_c) & (y < cy_c) & (np.hypot(x - cx_c, y - cy_c) >= p_curv["front_corner_radius"] + 1.4 * 5.0)
+    assert not (I["inner"] & out_corner).any(), "curved-corner exterior air leaked into I['inner']"
 
 
 # ---------------------------------------------------------------- solver

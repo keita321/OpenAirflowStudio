@@ -287,7 +287,7 @@ def make_handler(port):
             if p == "/":
                 return self.send_data((UI_DIR / "studio.html").read_bytes(), "text/html; charset=utf-8")
             if p == "/api/hello":
-                return self.send_data({"app": "open-airflow-studio", "version": "1.2"})
+                return self.send_data({"app": "open-airflow-studio", "version": "1.3.1"})
             if p == "/api/profiles":
                 return self.send_data({
                     pid: {
@@ -408,7 +408,7 @@ def main(argv=None):
         return 1
 
     url = f"http://127.0.0.1:{chosen}/"
-    print(f"OpenAirflow Studio v1.2 running at {url}", flush=True)
+    print(f"OpenAirflow Studio v1.3.1 running at {url}", flush=True)
     if not no_open:
         open_window(url, app_mode=app_mode)
     try:

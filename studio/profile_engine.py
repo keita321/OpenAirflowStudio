@@ -299,7 +299,7 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         c.shell[ring] = True
         inner[ring] = False
     c.fl[c.shell] = 1
-    I = {"openings": [], "warnings": [], "z_desk": z_desk}
+    I = {"openings": [], "warnings": [], "z_desk": z_desk, "inner": inner}
 
     # Validate override keys up front so typos never fail silently
     valid_fan_keys = {f["id"] for f in profile.get("fans", [])} | {f["group"] for f in profile.get("fans", [])}
@@ -329,14 +329,39 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
 
     # 2. Shell Openings & Dust Filters (Idelchik porous model)
     kf, df = Klin(1.5, 1.2, rho)
+    shell_bounds = ((ix0, ix1, kx[0], kx[1]), (iy0, iy1, ky[0], ky[1]), (iz0, iz1, kz[0], kz[1]))
+    snap_tol = max(2.5, 0.75 * dx)
     for op in profile.get("openings", []):
         ax = int(op["axis"])
         at = float(op["at"])
+        lo_w, hi_w, k_lo, k_hi = shell_bounds[ax]
+        if abs(at - lo_w) <= snap_tol and abs(at - lo_w) <= abs(at - hi_w):
+            k_op = k_lo
+        elif abs(at - hi_w) <= snap_tol:
+            k_op = k_hi
+        else:
+            k_op = near((X, Y, Z)[ax], at)
         o2 = [a for a in range(3) if a != ax]
         b2 = op["box"]
         coords = (x, y, z)
-        m = sheet(ax, at, (coords[o2[0]] > b2[0]) & (coords[o2[0]] < b2[1]) &
-                          (coords[o2[1]] > b2[2]) & (coords[o2[1]] < b2[3]))
+        m2d = ((coords[o2[0]] >= b2[0]) & (coords[o2[0]] < b2[1]) &
+               (coords[o2[1]] >= b2[2]) & (coords[o2[1]] < b2[3]))
+        if not m2d.any():
+            m2d = np.ones(c.sh, bool)
+            for j_o, a_o in enumerate(o2):
+                lo_b, hi_b = float(b2[2 * j_o]), float(b2[2 * j_o + 1])
+                sl_a = (coords[a_o] >= lo_b) & (coords[a_o] < hi_b)
+                if not sl_a.any():
+                    k_n = near((X, Y, Z)[a_o], 0.5 * (lo_b + hi_b))
+                    sl_a = np.zeros(c.sh, bool)
+                    s_n = [slice(None)] * 3
+                    s_n[2 - a_o] = k_n
+                    sl_a[tuple(s_n)] = True
+                m2d &= sl_a
+        m = np.zeros(c.sh, bool)
+        s_op = [slice(None)] * 3
+        s_op[2 - ax] = k_op
+        m[tuple(s_op)] = m2d[tuple(s_op)]
         m &= c.shell
         if not m.any():
             I["warnings"].append(f"opening '{op['name']}' is not on a case panel (check axis/at)")
@@ -377,10 +402,15 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
     for pz in profile.get("porous_zones", []):
         bx = pz["box"]
         m = B(bx) & ~c.shell
+        if not m.any():
+            m_thin = np.zeros(c.sh, bool)
+            m_thin[solid(bx)] = True
+            m = m_thin & ~c.shell
         if pz.get("clear_solid", True):
             c.fl[m & ~walls_around(bx, profile.get("solids", []))] = 0
         m = m & (c.fl == 0)
         if not m.any():
+            I["warnings"].append(f"porous_zone '{pz.get('name', '?')}' has zero fluid cells (check box/solids)")
             continue
         raw_L = pz.get("L", "auto")
         if raw_L is None or raw_L == "auto":
@@ -475,9 +505,13 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
     cpu_w0 = next((float(p["hx"]["watts"]) for p in profile.get("porous_zones", []) if p.get("hx", {}).get("id") == "cpu"), 0.0)
     comp_W_base_placed = 0.0
     roomy = binary_opening(c.fl == 0, np.ones((2, 2, 2), bool))
+    cpad = max(6.0, 1.5 * dx)
     for cp in profile.get("components", []):
         bx = cp["box"]
-        m = B([bx[0] - 6, bx[1] + 6, bx[2] - 6, bx[3] + 6, bx[4] - 6, bx[5] + 6]) & roomy & inner & (c.hx == 0)
+        cbox = [bx[0] - cpad, bx[1] + cpad, bx[2] - cpad, bx[3] + cpad, bx[4] - cpad, bx[5] + cpad]
+        m = B(cbox) & roomy & inner & (c.hx == 0)
+        if not m.any():
+            m = B(cbox) & (c.fl == 0) & inner & (c.hx == 0)
         w_base = float(cp["watts"])
         W_val = float(w_ov.get(cp["id"], w_base))
         if cp["id"] not in w_ov and cp.get("scale_with") == "cpu" and cpu_w0 > 0:
@@ -490,12 +524,20 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         total_W += W_val
     for hs in profile.get("heat_sources", []):
         m = B(hs["box"]) & roomy
+        if not m.any():
+            m = B(hs["box"]) & (c.fl == 0) & inner
+        if not m.any():
+            m_thin = np.zeros(c.sh, bool)
+            m_thin[solid(hs["box"])] = True
+            m = m_thin & (c.fl == 0) & inner
         if m.any():
             W_val = float(w_ov.get(hs["id"], hs["watts"]))
             if hs["id"] == "board":
                 W_val = max(0.0, W_val - comp_W_base_placed)
             c.q[m] += W_val / (m.sum() * d ** 3) / (rho * CP_AIR)
             total_W += W_val
+        else:
+            I["warnings"].append(f"heat_source '{hs.get('id', '?')}' touches no air")
 
     # 10. Heat lost through the case panels to the room
     U = float(profile.get("wall_U", WALL_U))
@@ -534,8 +576,16 @@ def analyze_profile(profile, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, us
         if hm.get("r_junction") is not None:
             o["Tj_" + hid] = o["Thx_" + hid] + hm["watts"] * float(hm["r_junction"])
 
+    dx_mm = float(X[1] - X[0]) if len(X) > 1 else 4.0
     for pname, pbox in profile.get("probes", {}).items():
-        m = (x > pbox[0]) & (x < pbox[1]) & (y > pbox[2]) & (y < pbox[3]) & (z > pbox[4]) & (z < pbox[5]) & fl
+        m = ((x >= pbox[0]) & (x <= pbox[1]) &
+             (y >= pbox[2]) & (y <= pbox[3]) &
+             (z >= pbox[4]) & (z <= pbox[5]) & fl)
+        if not m.any():
+            h_p = 0.5 * dx_mm + 1e-6
+            m = ((x >= pbox[0] - h_p) & (x <= pbox[1] + h_p) &
+                 (y >= pbox[2] - h_p) & (y <= pbox[3] + h_p) &
+                 (z >= pbox[4] - h_p) & (z <= pbox[5] + h_p) & fl)
         o["T_" + pname] = float(r["T"][m].mean()) if m.any() else 0.0
 
     o["Thx_rad"] = o.get("Thx_cpu", o.get("T_rad_in", 0.0))
@@ -545,8 +595,11 @@ def analyze_profile(profile, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, us
     o["Tvrm"] = o.get("T_vrm", 0.0)
     o["Tmem"] = o.get("T_mem", 0.0)
     o["Tpch"] = o.get("T_pch", 0.0)
-    I_box = profile["interior"]
-    m_int = (x > I_box["x"][0] + 2) & (x < I_box["x"][1] - 2) & (y > I_box["y"][0] + 2) & (y < I_box["y"][1] - 2) & (z > I_box["z"][0] + 5) & (z < I_box["z"][1] - 5) & fl
+    if "inner" in I:
+        m_int = I["inner"] & fl
+    else:
+        I_box = profile["interior"]
+        m_int = (x > I_box["x"][0] + 2) & (x < I_box["x"][1] - 2) & (y > I_box["y"][0] + 2) & (y < I_box["y"][1] - 2) & (z > I_box["z"][0] + 5) & (z < I_box["z"][1] - 5) & fl
     o["Tcase_avg"] = float(r["T"][m_int].mean()) if m_int.any() else 0.0
     o["heat_out"] = float(r["ho"])
     n_f = np.where(c.hx >= WALL_CODE0, c.hx - WALL_CODE0 + 1.0, 0.0)

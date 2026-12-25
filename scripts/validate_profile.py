@@ -28,15 +28,29 @@ def validate_static(prof_path, dxs=(5.0, 4.0, 3.0)):
         c, X, Y, Z, I, F, hx, W, *_ = pe.build_from_profile(prof, dx=dx)
         for w in I["warnings"]:
             issues.append(f"dx={dx}mm: {w}")
-        # Verify case sealing when openings are closed
-        fl = c.fl.copy()
+        # Verify case sealing when openings are closed (both non-opening shell integrity & 6-connected leak)
+        op_union = np.zeros(c.sh, bool)
         for _, _, _, m in I["openings"]:
-            fl[m] = 1
+            op_union |= m
+        fl = c.fl.copy()
+        fl[op_union] = 1
+        shell_holes = int((c.shell & ~op_union & (fl == 0)).sum())
+        if shell_holes > 0:
+            issues.append(f"dx={dx}mm: {shell_holes} non-opening case shell cells are air")
         lab, _ = label(fl == 0)
         b = prof["interior"]
         k = [int(np.argmin(np.abs(A - v))) for A, v in ((Z, b["z"][1] - 20), (Y, 0.5 * (b["y"][0] + b["y"][1])), (X, b["x"][0] + 25))]
         if lab[k[0], k[1], k[2]] == lab[-1, 2, 2] and lab[k[0], k[1], k[2]] != 0:
             issues.append(f"dx={dx}mm: case outer shell leaks around openings")
+        # Verify all declared probes hit at least one fluid cell (with 0.5*dx fallback)
+        xg, yg, zg = np.meshgrid(Z, Y, X, indexing="ij")[::-1]
+        h_p = 0.5 * dx + 1e-6
+        for pname, pb in prof.get("probes", {}).items():
+            pm = ((xg >= pb[0] - h_p) & (xg <= pb[1] + h_p) &
+                  (yg >= pb[2] - h_p) & (yg <= pb[3] + h_p) &
+                  (zg >= pb[4] - h_p) & (zg <= pb[5] + h_p) & (c.fl == 0))
+            if not pm.any():
+                issues.append(f"dx={dx}mm: probe '{pname}' hits zero fluid cells")
 
     # Verify all baffle modules produce 100% 2-manifold print-ready STLs
     bm = prof.get("baffle_modules", {})

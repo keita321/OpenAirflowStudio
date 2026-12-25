@@ -313,7 +313,10 @@ def rasterize_baffles(c, x, y, z, dx, baffles, interior):
     baffle_mask = np.zeros_like(c.fl, dtype=bool)
     min_th = max(2.4, dx * 1.15)
     ix, iy, iz = interior["x"], interior["y"], interior["z"]
-    inside = (x > ix[0] - 1) & (x < ix[1] + 1) & (y > iy[0] - 1) & (y < iy[1] + 1) & (z > iz[0] - 1) & (z < iz[1] + 1)
+    tol = max(1.0, 0.5 * dx + 1e-6)
+    inside = ((x >= ix[0] - tol) & (x <= ix[1] + tol) &
+              (y >= iy[0] - tol) & (y <= iy[1] + tol) &
+              (z >= iz[0] - tol) & (z <= iz[1] + tol))
     for b in (baffles or []):
         tp = b["type"]
         if tp == "fan_flange":
