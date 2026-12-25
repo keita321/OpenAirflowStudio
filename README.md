@@ -1,4 +1,4 @@
-# OpenAirflow Studio
+# <img src="./docs/icon.svg" width="38" height="38" align="absmiddle" alt="OpenAirflow Studio icon"> OpenAirflow Studio
 
 **PCケース内の風と熱をGPUで計算し、ファン設定と3Dプリント整流板を検討するためのオープンソースソフト（MIT）**
 
