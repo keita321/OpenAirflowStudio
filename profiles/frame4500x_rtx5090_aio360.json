@@ -102,19 +102,22 @@
     "glass_skirt": {
       "label": "ガラス側スカート (熱風逆流遮断)",
       "desc": "GPU側面〜ガラス壁の43mm隙間をZ=186mmで仕切り、GPU吸気への再循環を遮断",
-      "primitives": [{"name": "glass_skirt", "type": "box", "box": [-120, -77, -100, 235, 184, 188]}]
+      "primitives": [{"name": "glass_skirt", "type": "box", "box": [-120, -77, -100, 235, 184.6, 187.4], "flange": {"edge": "x1", "dz": -9.6, "thick": 2.8}}]
     },
     "mb_lip": {
       "label": "GPU-マザー間シールリブ",
       "desc": "GPU基板側の18mm隙間からの熱風落ち込みを遮断",
-      "primitives": [{"name": "mb_lip_full", "type": "box", "box": [62, 79, 20, 225, 184, 188]}]
+      "primitives": [{"name": "mb_lip_full", "type": "box", "box": [62.5, 78.5, 20, 225, 184.6, 187.4], "flange": {"edge": "x0", "dz": -9.6, "thick": 2.8}}]
     },
     "rear_duct": {
       "label": "背面排気誘導キャノピーダクト",
       "desc": "GPU排熱を背面排気へ集中誘導しつつVRM冷気レーンを開放",
       "primitives": [
-        {"name": "duct_roof", "type": "poly_extrude_x", "pts_yz": [[-105, 244], [-20, 260], [65, 295], [140, 355], [210, 396]], "x_range": [-120, -52], "thick": 3.0},
-        {"name": "duct_canopy", "type": "poly_extrude_x", "pts_yz": [[85, 320], [150, 368], [210, 396]], "x_range": [-52, 35], "thick": 3.0}
+        {"name": "duct_roof", "type": "poly_extrude_x", "pts_yz": [[-105, 244], [-20, 260], [65, 295], [140, 355], [210, 396]], "x_range": [-119, -52], "thick": 2.8},
+        {"name": "duct_canopy", "type": "poly_extrude_x", "pts_yz": [[85, 320], [150, 368], [210, 396]], "x_range": [-52, 35], "thick": 2.8}
+      ],
+      "print_extras": [
+        {"name": "rear_fan_m4_mount", "type": "fan_flange", "axis": 1, "rect": [-101.0, 19.0, 385.5, 400.5], "span": [207.5, 211.0], "holes": [[-93.5, 392.5, 2.25], [11.5, 392.5, 2.25]]}
       ]
     }
   }

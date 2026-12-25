@@ -1,9 +1,9 @@
-"""Self-checks for the geometry builder and the GPU solver (no test framework needed).
+"""Self-checks for the geometry builder, 2-manifold STL engine, and GPU thermal-fluid solver.
 
-  python tests/run_tests.py          geometry + physics (needs the built solver)
-  python tests/run_tests.py --cpu    geometry only
+  python tests/run_tests.py          geometry + STL + physics (18 tests, needs the built solver)
+  python tests/run_tests.py --cpu    geometry + STL only (no GPU required)
 """
-import copy, math, sys, traceback
+import copy, sys, tempfile, traceback
 from pathlib import Path
 import numpy as np
 from scipy.ndimage import label
@@ -11,19 +11,31 @@ from scipy.ndimage import label
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "studio"), str(ROOT / "scripts")]
 import profile_engine as pe
+import stl_builder as sb
 
 PROFILES = {p.stem: pe.load_profile(p) for p in sorted((ROOT / "profiles").glob("*.json"))}
 GRIDS = (6.0, 5.0, 4.0, 3.0, 2.5)
+CPU_TESTS = {
+    "test_case_is_sealed_except_for_declared_openings",
+    "test_openings_are_connected_and_no_trapped_air",
+    "test_heat_and_ua_do_not_depend_on_the_grid",
+    "test_thin_plates_exist_on_every_grid",
+    "test_flipping_a_fan_keeps_its_handedness",
+    "test_flush_wall_mounted_fans_preserve_panel_filters",
+    "test_coordinate_origin_invariance_and_desk_gap",
+    "test_baffle_stls_are_2manifold_split_and_support_all_axes",
+}
 
 
-# ---------------------------------------------------------------- geometry
+# ---------------------------------------------------------------- geometry & STL
 def test_case_is_sealed_except_for_declared_openings():
     for name, prof in PROFILES.items():
         for dx in GRIDS:
-            for shift in (0.0, 0.31 * dx):          # panels must survive any grid alignment
+            for shift in (0.0, 0.31 * dx):
                 q = copy.deepcopy(prof)
                 for o in q["openings"]:
-                    if o["axis"] < 2 and o["at"] == q["interior"]["xyz"[o["axis"]]][0]: o["at"] -= shift
+                    if o["axis"] < 2 and o["at"] == q["interior"]["xyz"[o["axis"]]][0]:
+                        o["at"] -= shift
                 q["interior"]["x"][0] -= shift; q["interior"]["y"][0] -= shift
                 c, X, Y, Z, I, *_ = pe.build_from_profile(q, dx=dx)
                 fl = c.fl.copy()
@@ -79,6 +91,82 @@ def test_flipping_a_fan_keeps_its_handedness():
     assert np.allclose(fa[11:14], -np.array(fb[11:14])) and fa[14] == fb[14]
 
 
+def test_flush_wall_mounted_fans_preserve_panel_filters():
+    """Fans mounted flush against the inside of case panels (at +/- thick/2) must never erase panel dust filters."""
+    prof = PROFILES["atx_mesh_aircooled"]
+    for dx in (5.0, 4.0, 2.5):
+        q1 = copy.deepcopy(prof)
+        for f in q1["fans"]:
+            if f["group"] == "front": f["center"][1] = -225.0 + 12.5
+            elif f["group"] == "rear": f["center"][1] = 225.0 - 12.5
+            elif f["group"].startswith("top"): f["center"][2] = 460.0 - 12.5
+        q0 = copy.deepcopy(q1)
+        q0["fans"] = [f for f in q0["fans"] if f["id"] == "psu"]
+        c0, *_ = pe.build_from_profile(q0, dx=dx, us=40.0)
+        c1, *_ = pe.build_from_profile(q1, dx=dx, us=40.0)
+        shell_por = c0.shell & (c0.fl == 0) & (c0.zn > 0)
+        assert not (shell_por & (c1.zn != c0.zn)).any(), f"dx={dx}: flush fan erased case panel filter/grille resistance"
+        assert not (c0.shell & (c0.fl == 1) & (c1.fl == 0)).any(), f"dx={dx}: flush fan punched hole in solid shell"
+
+
+def test_coordinate_origin_invariance_and_desk_gap():
+    """Shifting a profile's Z origin (e.g. case bottom at Z=0 or Z=-100) must preserve desk_gap and identical grid."""
+    base = PROFILES["atx_mesh_aircooled"]
+    c_ref, _, _, Z_ref, I_ref, *_ = pe.build_from_profile(base, dx=4.0)
+    for dz in (-20.0, -120.0):
+        q = copy.deepcopy(base)
+        q["interior"]["z"] = [v + dz for v in q["interior"]["z"]]
+        for op in q["openings"]:
+            if op["axis"] == 2: op["at"] += dz
+            else: op["box"][2] += dz; op["box"][3] += dz
+        for k in ("solids", "voids", "porous_zones", "heat_sources", "components"):
+            for it in q.get(k, []):
+                it["box"][4] += dz; it["box"][5] += dz
+        for f in q["fans"]:
+            f["center"][2] += dz
+        c_sh, _, _, Z_sh, I_sh, *_ = pe.build_from_profile(q, dx=4.0)
+        assert not I_sh["warnings"], f"dz={dz}: unexpected warnings {I_sh['warnings']}"
+        assert c_sh.sh == c_ref.sh, f"dz={dz}: shape changed {c_ref.sh} -> {c_sh.sh}"
+        assert np.allclose(Z_sh - dz, Z_ref), f"dz={dz}: Z coordinates shifted relative to desk"
+        assert np.array_equal(c_sh.fl, c_ref.fl), f"dz={dz}: solid voxel mask differs under Z translation"
+
+
+def test_baffle_stls_are_2manifold_split_and_support_all_axes():
+    """All extrusion axes (x/y/z), tilted plates, M4 hole flanges, and 220mm splits must be strictly 2-manifold."""
+    for ax_t, k_pts, k_rng in (("poly_extrude_x", "pts_yz", "x_range"),
+                               ("poly_extrude_y", "pts_xz", "y_range"),
+                               ("poly_extrude_z", "pts_xy", "z_range")):
+        tris = sb.primitives_to_tris([{"type": ax_t, k_pts: [[0, 10], [40, 25], [85, 60]], k_rng: [-30, 30], "thick": 2.8}])
+        m = sb.check_manifold(tris)
+        assert m["tris"] > 20 and m["non_manifold"] == 0 and m["bad_winding"] == 0 and m["volume_cm3"] > 0, f"{ax_t}: {m}"
+
+    for name, prof in PROFILES.items():
+        bm = prof.get("baffle_modules", {})
+        if not bm:
+            continue
+        with tempfile.TemporaryDirectory() as td:
+            res = sb.export_printable_stl_kit(td, prof, mod_ids=list(bm.keys()),
+                                              custom_plates=[{"x": 0, "y": 0, "z": 200, "width": 80, "length": 260,
+                                                              "thick": 2.8, "tilt_yz": 15, "tilt_xz": -10, "yaw_xy": 20}])
+            for part in res["parts"]:
+                assert part["non_manifold"] == 0 and part["bad_winding"] == 0 and part["volume_cm3"] > 0, f"{name} {part}"
+                assert abs(part["min_mm"][2]) < 1e-4, f"{part['file']} not resting on Z=0: {part['min_mm']}"
+                assert part["span_mm"][0] <= 210.5 and part["span_mm"][1] <= 210.5, f"{part['file']} exceeds 210mm bed: {part['span_mm']}"
+
+    # Also verify shipped showcase STLs on disk
+    for sf in sorted((ROOT / "results" / "showcase" / "C1_baffle_stls").glob("*.stl")):
+        if sf.name.startswith("assembly"):
+            continue
+        raw = sf.read_bytes()
+        nt = int.from_bytes(raw[80:84], "little")
+        tris = np.zeros((nt, 3, 3), dtype=np.float64)
+        for i in range(nt):
+            off = 84 + i * 50
+            tris[i] = np.frombuffer(raw, dtype="<f4", count=9, offset=off + 12).reshape(3, 3)
+        m = sb.check_manifold(tris)
+        assert m["non_manifold"] == 0 and m["bad_winding"] == 0 and m["volume_cm3"] > 0, f"shipped {sf.name}: {m}"
+
+
 # ---------------------------------------------------------------- solver
 def _solve(c, sec, tag="unit", avg=0.5):
     import subprocess
@@ -88,7 +176,8 @@ def _solve(c, sec, tag="unit", avg=0.5):
     pr = subprocess.run([str(pe.GPU_EXE), str(b), str(o), str(st), str(int(st * avg)), "-"], capture_output=True, text=True)
     assert pr.returncode == 0, pr.stderr
     r = pe.read_out(o)
-    for f in (b, o, Path(str(o) + ".log")): f.unlink()
+    for f in (b, o, Path(str(o) + ".log")):
+        f.unlink(missing_ok=True)
     return r
 
 
@@ -99,7 +188,6 @@ def test_laminar_channel_matches_the_exact_solution():
     c.fl[0] = c.fl[-1] = 1
     H, g = n * dx, 40.0
     m = c.fl == 0
-    # a fan with a flat curve and no swirl is a uniform body force of Pmax / (rho L)
     L = 8 * dx
     c.fans.append((1e9, g * pe.RHO_DEFAULT * L, 0.0, 0.0, 1.0, L, 0.0, 0.0, 4.0, 4.0, 4.0, 1.0, 0.0, 0.0, -1))
     c.zn[m] = c.zone(fan=0)
@@ -142,6 +230,28 @@ def test_diagonal_wall_does_not_leak():
     assert q < 0.15, f"{q:.2f} m3/h passes through a closed staircase wall"
 
 
+def test_thermal_calorimetry_and_heat_exchanger_match_exact_thermodynamics():
+    """Plug-flow duct with known mass flow and HX (W=12W, UA=3W/K): outlet dT = W/(m_dot*cp) and Thx - T_core = W/UA."""
+    nx, ny, nz, dx = 8, 8, 72, 5e-3
+    c = pe.Case(nx, ny, nz, dx, us=40.0, Cs=0.17, gb=0.0, heat=1, bc=(2, 2, 2, 2, 1, 1), sponge=5)
+    c.zn[34] = c.zone(K=(0, 0, 4.0))
+    c.fans.append((1e9, 10.0, 0.0, 0.0, 1.0, 6 * dx, 0.0, 0.0, 4, 4, 15, 0, 0, 1.0, -1))
+    c.zn[12:18] = c.zone(fan=0)
+    hx_mask = np.zeros(c.sh, dtype=bool)
+    hx_mask[24:32, 1:-1, 1:-1] = True
+    W, UA = 12.0, 3.0
+    c.exch(hx_mask, W, UA / (hx_mask.sum() * dx ** 3), u_ref=0.0)
+    r = _solve(c, 2.5, tag="unit_calorim", avg=0.5)
+    area = (nx - 2) * (ny - 2) * dx * dx
+    uz_out = float(r["u"][2][48:58, 1:-1, 1:-1].mean())
+    dt_exact = W / (pe.RHO_DEFAULT * area * uz_out * pe.CP_AIR)
+    dt_out = float(r["T"][48:58, 1:-1, 1:-1].mean())
+    t_core = float(r["T"][hx_mask].mean())
+    thx = float(r["hxT"][0])
+    assert abs(dt_out / dt_exact - 1.0) < 0.025, f"outlet dT {dt_out:.3f} C vs exact {dt_exact:.3f} C"
+    assert abs((thx - t_core) - (W / UA)) < 0.05, f"Thx - Tcore = {thx - t_core:.3f} K vs W/UA = {W/UA:.3f} K"
+
+
 def test_fans_return_their_catalogue_curve():
     import fan_bench as fb
     t = pe.load_kex()
@@ -151,6 +261,34 @@ def test_fans_return_their_catalogue_curve():
         q, p = fb.bench(kind, 4.0, pe.kex_for(t, kind, 4.0), 1000.0, sec=2.0)
         want = fb.curve(q, f[4], f[5])
         assert abs(p - want) < 0.12 * f[5], f"{kind}: {p:.1f} Pa at {q:.1f} m3/h, curve says {want:.1f}"
+
+
+def test_zero_hub_fan_swirl_is_stable():
+    """A fan with hub=0 must remain numerically stable without 1/r swirl singularity."""
+    prof = copy.deepcopy(PROFILES["matx_compact_aio240"])
+    prof["fans"][0]["hub"] = 0
+    o, _ = pe.simulate(prof, dx=6.0, seconds=1.5, tag="unit_nohub")
+    assert np.isfinite(o["Tin_gpu"]) and o["Q_" + prof["fans"][0]["id"]] > 10.0
+
+
+def test_override_precedence_unknown_warnings_and_many_exchangers():
+    """Individual fan ID overrides group; unknown keys warn; >8 heat exchangers solve cleanly."""
+    prof = copy.deepcopy(PROFILES["frame4500x_rtx5090_aio360"])
+    _, _, _, _, I_bad, _, _, _, used_rpm, _ = pe.build_from_profile(
+        prof, dx=6.0, rpm_overrides={"top": 1000, "top2": 1600, "typo_fan": 900}
+    )
+    assert used_rpm["top0"] == 1000.0 and used_rpm["top1"] == 1000.0 and used_rpm["top2"] == 1600.0
+    assert any("typo_fan" in w for w in I_bad["warnings"]), "unknown fan key did not emit warning"
+
+    # Add 8 extra board components in open front upper chamber so total HX count = 2 + 3 + 8 = 13 (> legacy 8 limit!)
+    for idx in range(8):
+        z0 = 248 + idx * 18
+        prof["components"].append({
+            "id": f"extra_ic_{idx}", "label": f"IC{idx}",
+            "box": [-95, -65, -160, -110, z0, z0 + 12], "watts": 1.0, "area_cm2": 30, "length_mm": 30
+        })
+    o, x = pe.simulate(prof, dx=6.0, seconds=2.0, tag="unit_13hx")
+    assert len(x["c"].hW) == 13 and np.isfinite(o["Thx_gpu"])
 
 
 def test_energy_and_volume_balance():
@@ -182,8 +320,7 @@ def test_timestep_refinement_preserves_psu_flow_and_temps():
 if __name__ == "__main__":
     tests = [(k, v) for k, v in list(globals().items()) if k.startswith("test_")]
     if "--cpu" in sys.argv:
-        tests = [t for t in tests if t[0] in ("test_case_is_sealed_except_for_declared_openings", "test_openings_are_connected_and_no_trapped_air",
-                 "test_heat_and_ua_do_not_depend_on_the_grid", "test_thin_plates_exist_on_every_grid", "test_flipping_a_fan_keeps_its_handedness")]
+        tests = [t for t in tests if t[0] in CPU_TESTS]
     bad = 0
     for k, f in tests:
         try:

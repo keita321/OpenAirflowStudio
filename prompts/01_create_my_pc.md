@@ -20,7 +20,10 @@ AGENTS.md と profiles/ の既存テンプレートを読んで、私のPC専用
   - 底面/側面: [例: なし]
 - 室温: [例: 22℃]
 
-作成したら `python scripts/run_benchmark.py --profile profiles/my_custom_pc.json --dx 4 --seconds 10 --tag my_base`
-を実行し、[profile warning] が出ないこと、熱と風量の収支が約3%以内であること、全ファンの風量が妥当であることを確認してください。
-AGENTS.md の手順で hx.u_ref を設定し、推定した値（寸法、風量、発熱、UA）は一覧にして私に教えてください。
+作成したら以下を順に実行してください：
+1. `python scripts/validate_profile.py --profile profiles/my_custom_pc.json --calibrate-uref --write`
+   （外壁の密閉性・吸排気口の貫通・PSU/GPUファンの clear_through を検証し、hx.u_ref を自動較正して保存）
+2. `python scripts/run_benchmark.py --profile profiles/my_custom_pc.json --dx 4 --seconds 10 --tag my_base`
+   （[profile warning] がゼロ、熱と風量の収支が約3%以内、全ファンの実風量が妥当であることを確認）
+推定した値（寸法、風量、発熱、UA）は一覧にして私に教えてください。
 ```

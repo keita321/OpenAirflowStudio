@@ -1,7 +1,7 @@
 // Ultra-fast Zero-Sync GPU Thermal-Fluid LBM Solver (OpenCL C)
-// D3Q19 Regularized LBM + Smagorinsky LES + Actuator-Disk Fans (P-Q + Swirl)
-// + Anisotropic Porous Media + Boussinesq Buoyancy + 2nd-order Van Leer TVD Energy
-// + Velocity-dependent heat exchangers + case-wall heat loss
+// D3Q19 Regularized LBM + Smagorinsky LES + Actuator-Disk Fans (P-Q + Rankine-Core Swirl)
+// + Anisotropic Porous Media + Boussinesq Buoyancy + Mass-Consistent Van Leer TVD Energy
+// + Unconditionally-Positive Semi-Implicit Velocity-Dependent Heat Exchangers & Wall Loss
 
 #define Q 19
 
@@ -130,8 +130,7 @@ __kernel void lbm_step(
     __global float* A0,
     __global float* A1,
     __global float* A2,
-    __global float* A3,
-    __global float* A5
+    __global float* A3
 ) {
     int x = get_global_id(0) + 1;
     int y = get_global_id(1) + 1;
@@ -161,7 +160,7 @@ __kernel void lbm_step(
     float az_m = g[5]-g[6]+g[11]-g[12]-g[13]+g[14]+g[15]-g[16]-g[17]+g[18];
 
     float ir = 1.0f / fmax(r, 1e-6f);
-    float fx_l = 0.0f, fy_l = 0.0f, fz_l = gbl * T[c];
+    float fx_l = 0.0f, fy_l = 0.0f, fz_l = (gbl != 0.0f) ? (gbl * T[c]) : 0.0f;
     float vx = ax_m * ir;
     float vy = ay_m * ir;
     float vz = az_m * ir + 0.5f * fz_l;
@@ -176,8 +175,9 @@ __kernel void lbm_step(
             float pz = (float)z - fa.c2;
             float pn = px * fa.n0 + py * fa.n1 + pz * fa.n2;
             px -= pn * fa.n0; py -= pn * fa.n1; pz -= pn * fa.n2;
-            float r2 = px * px + py * py + pz * pz + 1e-6f;
-            float tg = (float)fa.sgn * fa.zs / r2;
+            float r2 = px * px + py * py + pz * pz;
+            // Rankine solid-body core floor (r_core = 1.5 cells) prevents 1/r singularity if hub=0
+            float tg = (float)fa.sgn * fa.zs / fmax(r2, 2.25f);
             float ex = fa.zf * fa.n0 + tg * (fa.n1 * pz - fa.n2 * py);
             float ey = fa.zf * fa.n1 + tg * (fa.n2 * px - fa.n0 * pz);
             float ez = fa.zf * fa.n2 + tg * (fa.n0 * py - fa.n1 * px);
@@ -232,10 +232,6 @@ __kernel void lbm_step(
     float tau = t0f + tt + sp;
     float om = 1.0f / tau;
     float k1 = 4.5f * (1.0f - om);
-    // Body-force weight. The regularised collision rebuilds f from (rho, v, Pi) only, i.e. it drops the
-    // non-equilibrium momentum -F/2. With v = m/rho + F/2 already in the equilibrium, the remaining
-    // half must be added in full: post-collision momentum = rho v + F/2 = m + F for every tau.
-    // (Guo's BGK weight 1 - om/2 would tend to 0 here and apply only ~half of every force.)
     float k2 = 0.5f;
 
     float tr = (pxx + pyy + pzz) * (1.0f / 3.0f);
@@ -271,7 +267,6 @@ __kernel void lbm_step(
         if (do_avg) {
             A0[c] += vx; A1[c] += vy; A2[c] += vz;
             A3[c] += (r - 1.0f);
-            A5[c] += (vx * vx + vy * vy + vz * vz);
         }
     }
 }
@@ -322,7 +317,7 @@ __kernel void lbm_bc_list(
     }
     if (fl[nb] == 1) {
         for (int i = 0; i < Q; i++) dst[(long)i * P + c] = wt[i];
-        ux[c] = 0.0f; uy[c] = 0.0f; uz[c] = 0.0f; rh[c] = 1.0f;
+        if (mac) { ux[c] = 0.0f; uy[c] = 0.0f; uz[c] = 0.0f; rh[c] = 1.0f; nt[c] = 0.0f; }
         return;
     }
 
@@ -364,7 +359,7 @@ __kernel void lbm_bc_list(
     if (mac) { ux[c] = a1; uy[c] = q1; uz[c] = e1; nt[c] = nt[nb]; rh[c] = r1; }
 }
 
-// One workgroup per fan (32 workgroups x 256 threads): reduces fan velocity & updates P-Q curve entirely on GPU!
+// One workgroup per fan: reduces fan velocity & updates P-Q curve entirely on GPU!
 __kernel void update_fans_gpu(
     const int nf, const float us, const float dt, const float dx, const float rho0,
     const float alpha_q, const int do_avg,
@@ -414,10 +409,8 @@ __kernel void update_fans_gpu(
         float p = (qv < 0.0f) ? fs.Pmax * (1.0f - fs.a * qv)
                               : fs.Pmax * (1.0f - fs.a * qv - (1.0f - fs.a) * qv * qv);
         float v = q_cur / fmax(fs.A, 1e-9f);
-        // Shaft torque comes from the real total pressure rise (static curve + outlet dynamic head).
-        // kex only compensates losses of the discretised rotor, so it must not add swirl.
         float p_aero = fmax(p, 0.0f) + 0.5f * rho0 * v * v;
-        p += fs.kex * 0.5f * rho0 * v * fabs(v);   // opposes the numerical loss in either direction
+        p += fs.kex * 0.5f * rho0 * v * fabs(v);
         fp[k] = p;
         float acc = p / (rho0 * fmax(fs.L, 1e-9f));
         FD[k].zf = acc * dt / us;
@@ -425,15 +418,13 @@ __kernel void update_fans_gpu(
     }
 }
 
-// Local air-side conductance relative to the reference point: (|u| / u_ref)^m.
-// hw[2*i] = u_ref (lattice units, 0 = constant UA), hw[2*i+1] = m. Floor = natural convection in a stalled core.
 inline float hx_weight(__global const float* hw, int hi, float u, float v, float w) {
     float ur = hw[2 * hi];
     if (ur <= 0.0f) return 1.0f;
     return clamp(pow(sqrt(u * u + v * v + w * w) / ur, hw[2 * hi + 1]), 0.15f, 4.0f);
 }
 
-// One workgroup per heat exchanger (nh workgroups x 256 threads): updates HX temp entirely on GPU!
+// One workgroup per heat exchanger (up to HX_MAX=24): updates HX temp entirely on GPU!
 __kernel void update_hx_gpu(
     const int nh, const float dx, const float dt, const float ml, const float rho0,
     const int do_avg,
@@ -509,7 +500,8 @@ __kernel void temp_step(
     __global const float* hq,
     __global const float* hf,
     __global float* A4,
-    __global const float* hw
+    __global const float* hw,
+    __global const float* rh
 ) {
     int x = get_global_id(0) + 1;
     int y = get_global_id(1) + 1;
@@ -521,7 +513,9 @@ __kernel void temp_step(
 
     float tc = T[c];
     float ntc = nt[c];
-    float sum = 0.0f;
+    float rhc = fmax(rh[c], 0.5f);
+    float inv_rhc = 1.0f / rhc;
+    float adv_sum = 0.0f, dif_sum = 0.0f, in_wt = 0.0f, dif_wt = 0.0f;
     long sy = (long)nx;
     long sz = (long)nx * (long)ny;
 
@@ -529,7 +523,8 @@ __kernel void temp_step(
         long n_ = c + (o); \
         if (!fl[n_]) { \
             float tn = T[n_]; \
-            float uf = 0.5f * (V[c] + V[n_]) * (sg); \
+            float rhn = fmax(rh[n_], 0.5f); \
+            float uf = 0.5f * (rhc * V[c] + rhn * V[n_]) * inv_rhc * (sg); \
             float tf; \
             if (lim) { \
                 tf = (uf > 0.0f) ? tc : tn; \
@@ -543,7 +538,10 @@ __kernel void temp_step(
                 tf = van_leer(tm, tn, tc); \
             } \
             float al = al0 + 0.5f * (ntc + nt[n_]) * (1.0f / 0.85f); \
-            sum += uf * (tf - tc) - al * (tn - tc); \
+            adv_sum += uf * (tf - tc); \
+            dif_sum += al * (tn - tc); \
+            in_wt += fmax(-uf, 0.0f) + 0.5f * fmax(uf, 0.0f); \
+            dif_wt += al; \
         } \
     }
 
@@ -555,14 +553,24 @@ __kernel void temp_step(
     DO_FACE(uz, -sz, -1.0f, (z == 1))
     #undef DO_FACE
 
+    // Positivity / TVD monotonicity guard: prevent 3D explicit Fourier + CFL sum from exceeding 0.94
+    float max_dif = fmax(0.0f, (0.94f / ml) - in_wt);
+    if (dif_wt > max_dif && dif_wt > 1e-8f) {
+        dif_sum *= (max_dif / dif_wt);
+    }
+
     uchar hi = hx[c];
-    float tn_val = tc - ml * sum + ml * dt * qs[c];
-    if (hi) tn_val += hq[hi] * hx_weight(hw, hi, ux[c], uy[c], uz[c]) * (hf[hi] - tc);
+    float tn_val = tc - ml * (adv_sum - dif_sum) + ml * dt * qs[c];
+    if (hi) {
+        // Unconditionally stable backward-Euler implicit source step (exact fixed-point energy balance!)
+        float b = hq[hi] * hx_weight(hw, hi, ux[c], uy[c], uz[c]);
+        tn_val = (tn_val + b * hf[hi]) / (1.0f + b);
+    }
     T2[c] = tn_val;
     if (do_avg) A4[c] += tn_val;
 }
 
-// Compact 1D shell temperature BC + local-reduced diagnostics
+// Compact 1D shell temperature BC + mass-consistent local-reduced diagnostics
 __kernel void temp_bc_list(
     const int n_bc, const int nx, const int ny, const int nz,
     const int bc0, const int bc1, const int bc2, const int bc3, const int bc4, const int bc5,
@@ -574,7 +582,8 @@ __kernel void temp_bc_list(
     __global const float* uz,
     __global float* T,
     __global float* A4,
-    __global float* diag_out
+    __global float* diag_out,
+    __global const float* rh
 ) {
     __local float b_ho[256], b_mo[256], b_mi[256];
     int idx = get_global_id(0);
@@ -605,14 +614,16 @@ __kernel void temp_bc_list(
             if (per) {
                 tval = T[nb];
             } else {
+                float rmf = 0.5f * (fmax(rh[c], 0.5f) + fmax(rh[nb], 0.5f));
                 float un = 0.0f;
-                if (x == 0) un -= 0.5f * (ux[c] + ux[nb]);
-                if (x == nx - 1) un += 0.5f * (ux[c] + ux[nb]);
-                if (y == 0) un -= 0.5f * (uy[c] + uy[nb]);
-                if (y == ny - 1) un += 0.5f * (uy[c] + uy[nb]);
-                if (z == 0) un -= 0.5f * (uz[c] + uz[nb]);
-                if (z == nz - 1) un += 0.5f * (uz[c] + uz[nb]);
+                if (x == 0) un -= 0.5f * (rh[c] * ux[c] + rh[nb] * ux[nb]);
+                if (x == nx - 1) un += 0.5f * (rh[c] * ux[c] + rh[nb] * ux[nb]);
+                if (y == 0) un -= 0.5f * (rh[c] * uy[c] + rh[nb] * uy[nb]);
+                if (y == ny - 1) un += 0.5f * (rh[c] * uy[c] + rh[nb] * uy[nb]);
+                if (z == 0) un -= 0.5f * (rh[c] * uz[c] + rh[nb] * uz[nb]);
+                if (z == nz - 1) un += 0.5f * (rh[c] * uz[c] + rh[nb] * uz[nb]);
                 tval = (un > 0.0f) ? T[nb] : 0.0f;
+                (void)rmf;
                 if (do_diag && ne == 1 && fl[nb] != 1) {
                     if (un > 0.0f) { l_ho = un * T[nb]; l_mo = un; }
                     else { l_mi = -un; }

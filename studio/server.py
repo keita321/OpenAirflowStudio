@@ -1,13 +1,12 @@
 """
 OpenAirflow Studio — Universal Profile-Driven Local Desktop Server (MIT License)
-Serves the macOS-inspired WebGL2 3D GUI, dynamically generates 100% original procedural 3D meshes
-for ANY JSON profile in profiles/, runs RTX/OpenCL GPU simulations live, and exports watertight STLs.
+Serves the WebGL2 3D GUI, generates procedural (or custom) 3D meshes for ANY JSON profile in profiles/,
+runs OpenCL GPU simulations live, and exports 2-manifold 220x220mm split printable STLs.
 """
-import gzip, json, math, os, re, struct, subprocess, sys, threading, time, urllib.request, webbrowser
+import atexit, gzip, json, math, os, re, struct, subprocess, sys, threading, time, urllib.request, webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import numpy as np
 
 STUDIO_DIR = Path(__file__).resolve().parent
 ROOT_DIR = STUDIO_DIR.parent
@@ -20,11 +19,12 @@ UI_DIR = STUDIO_DIR / "ui"
 
 sys.path.insert(0, str(STUDIO_DIR))
 from profile_engine import (
-    load_profile, build_from_profile, read_out, analyze_profile,
-    generate_display_mesh, export_air_profile, GPU_EXE
+    GPU_EXE, analyze_profile, build_from_profile, detect_cooling_mode,
+    export_air_profile, generate_display_mesh, load_profile, read_out,
 )
+from stl_builder import export_printable_stl_kit, primitives_to_tris
 
-PORT = 8790
+DEFAULT_PORT = 8790
 LOCK = threading.Lock()
 SEEN = [time.time()]
 JOB = {
@@ -33,70 +33,50 @@ JOB = {
     "error": "", "proc": None, "cancel": False,
 }
 
-# Cache loaded profiles & procedural 3D meshes
 PROFILES = {}
 MESH_CACHE = {}
 BAFFLE_MESH_CACHE = {}
 
 
-def box_tris(x0, x1, y0, y1, z0, z1):
-    p = [(x0,y0,z0),(x1,y0,z0),(x1,y1,z0),(x0,y1,z0),(x0,y0,z1),(x1,y0,z1),(x1,y1,z1),(x0,y1,z1)]
-    faces = [(0,2,1),(0,3,2),(4,5,6),(4,6,7),(0,1,5),(0,5,4),(2,3,7),(2,7,6),(0,4,7),(0,7,3),(1,2,6),(1,6,5)]
-    return [[p[a], p[b], p[c]] for a, b, c in faces]
+def _cleanup_job_proc():
+    with LOCK:
+        proc = JOB.get("proc")
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
 
 
-def extrude_ribbon_x_tris(pts_yz, x0, x1, thick=2.8, sub_div=5):
-    pts = np.asarray(pts_yz, dtype=np.float64)
-    dense = []
-    for i in range(len(pts) - 1):
-        p0, p1 = pts[max(0, i - 1)], pts[i]
-        p2, p3 = pts[i + 1], pts[min(len(pts) - 1, i + 2)]
-        steps = sub_div if i < len(pts) - 2 else sub_div + 1
-        for k in range(steps):
-            t = k / sub_div; t2, t3 = t*t, t*t*t
-            q = 0.5*((2*p1)+(-p0+p2)*t+(2*p0-5*p1+4*p2-p3)*t2+(-p0+3*p1-3*p2+p3)*t3)
-            dense.append(q)
-    dense = np.asarray(dense)
-    tang = np.zeros_like(dense)
-    tang[0] = dense[1] - dense[0]; tang[-1] = dense[-1] - dense[-2]
-    tang[1:-1] = dense[2:] - dense[:-2]
-    tang /= np.linalg.norm(tang, axis=1, keepdims=True)
-    nrm = np.column_stack([-tang[:, 1], tang[:, 0]])
-    top_yz, bot_yz = dense + 0.5*thick*nrm, dense - 0.5*thick*nrm
-    tris = []
-    q3 = lambda x, yz: [float(x), float(yz[0]), float(yz[1])]
-    for i in range(len(dense) - 1):
-        a,b,c,d = q3(x0,top_yz[i]),q3(x1,top_yz[i]),q3(x1,top_yz[i+1]),q3(x0,top_yz[i+1]); tris += [[a,b,c],[a,c,d]]
-        a,b,c,d = q3(x0,bot_yz[i]),q3(x0,bot_yz[i+1]),q3(x1,bot_yz[i+1]),q3(x1,bot_yz[i]); tris += [[a,b,c],[a,c,d]]
-        a,b,c,d = q3(x0,bot_yz[i]),q3(x0,top_yz[i]),q3(x0,top_yz[i+1]),q3(x0,bot_yz[i+1]); tris += [[a,b,c],[a,c,d]]
-        a,b,c,d = q3(x1,bot_yz[i]),q3(x1,bot_yz[i+1]),q3(x1,top_yz[i+1]),q3(x1,top_yz[i]); tris += [[a,b,c],[a,c,d]]
-    a,b,c,d = q3(x0,bot_yz[0]),q3(x1,bot_yz[0]),q3(x1,top_yz[0]),q3(x0,top_yz[0]); tris += [[a,b,c],[a,c,d]]
-    a,b,c,d = q3(x0,bot_yz[-1]),q3(x0,top_yz[-1]),q3(x1,top_yz[-1]),q3(x1,bot_yz[-1]); tris += [[a,b,c],[a,c,d]]
-    return tris
+atexit.register(_cleanup_job_proc)
 
 
-def plate_tris(p):
-    cx, cy, cz = p["center"]
-    w, l, th = float(p["width"]), float(p["length"]), float(p.get("thick", 2.8))
-    ry, rx, rt = [math.radians(float(p.get(k, 0.0))) for k in ("yaw_xy", "tilt_yz", "tilt_xz")]
-    def xf(u, v, z):
-        c, s = math.cos(-rt), math.sin(-rt); u, z = u*c + z*s, -u*s + z*c
-        c, s = math.cos(-rx), math.sin(-rx); v, z = v*c + z*s, -v*s + z*c
-        c, s = math.cos(-ry), math.sin(-ry); u, v = u*c + v*s, -u*s + v*c
-        return [cx + u, cy + v, cz + z]
-    hw, hl, ht = w/2, l/2, th/2
-    V = [xf(sx*hw, sy*hl, sz*ht) for sz in (-1, 1) for sx, sy in ((-1,-1),(1,-1),(1,1),(-1,1))]
-    faces = [(0,2,1),(0,3,2),(4,5,6),(4,6,7),(0,1,5),(0,5,4),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,0,4),(3,4,7)]
-    return [[V[a], V[b], V[c]] for a, b, c in faces]
+def _fin(val, lo, hi, label):
+    v = float(val)
+    if not math.isfinite(v) or v < lo or v > hi:
+        raise ValueError(f"{label} の値 ({val}) が範囲外です ({lo}〜{hi})")
+    return v
 
 
-def primitives_to_tris(prims):
-    tris = []
-    for p in prims:
-        if p["type"] == "box": tris += box_tris(*p["box"])
-        elif p["type"] == "poly_extrude_x": tris += extrude_ribbon_x_tris(p["pts_yz"], p["x_range"][0], p["x_range"][1], p.get("thick", 2.8))
-        elif p["type"] == "plate": tris += plate_tris(p)
-    return tris
+def _clean_custom_plates(customs):
+    out = []
+    for idx, cp in enumerate((customs or [])[:24]):
+        out.append({
+            "name": f"custom_plate_{idx + 1:02d}",
+            "type": "plate",
+            "center": [
+                _fin(cp.get("x", 0.0), -1000.0, 1000.0, "板X"),
+                _fin(cp.get("y", 0.0), -1000.0, 1000.0, "板Y"),
+                _fin(cp.get("z", 200.0), -1000.0, 1500.0, "板Z"),
+            ],
+            "width": _fin(cp.get("width", 80.0), 4.0, 800.0, "板幅"),
+            "length": _fin(cp.get("length", 120.0), 4.0, 800.0, "板長さ"),
+            "thick": _fin(cp.get("thick", 2.8), 1.2, 30.0, "板厚"),
+            "tilt_xz": _fin(cp.get("tilt_xz", 0.0), -180.0, 180.0, "傾きXZ"),
+            "tilt_yz": _fin(cp.get("tilt_yz", 0.0), -180.0, 180.0, "傾きYZ"),
+            "yaw_xy": _fin(cp.get("yaw_xy", 0.0), -180.0, 180.0, "回転XY"),
+        })
+    return out
 
 
 def reload_profiles():
@@ -109,7 +89,7 @@ def reload_profiles():
         bm = {}
         for mid, minfo in prof.get("baffle_modules", {}).items():
             tris = primitives_to_tris(minfo["primitives"])
-            bm[mid] = {"label": minfo["label"], "desc": minfo["desc"],
+            bm[mid] = {"label": minfo["label"], "desc": minfo.get("desc", ""),
                        "verts": [round(x, 2) for t in tris for v in t for x in v]}
         BAFFLE_MESH_CACHE[pid] = bm
 
@@ -119,28 +99,35 @@ reload_profiles()
 
 def read_air_head(path):
     with gzip.open(path, "rb") as f:
-        if f.read(4) != b"AIR1": raise ValueError("Invalid AIR1")
+        if f.read(4) != b"AIR1":
+            raise ValueError("Invalid AIR1")
         n = struct.unpack("<I", f.read(4))[0]
+        if n > 2_000_000:
+            raise ValueError("Header too large")
         return json.loads(f.read(n))
 
 
 def list_all_results():
     items = []
     seen = set()
-    for folder, default_cat in [(RESULTS_DIR, "ユーザー計算結果"), (SHOWCASE_DIR, "2.5mm超精細デモ (FRAME 4500X)")]:
-        if not folder.exists(): continue
+    for folder, default_cat in [(RESULTS_DIR, "ユーザー計算結果"), (SHOWCASE_DIR, "2.5mm計算例 (FRAME 4500X)")]:
+        if not folder.exists():
+            continue
         for fn in sorted(folder.glob("*.air"), reverse=True):
             rel = str(fn.relative_to(RESULTS_DIR)).replace("\\", "/")
-            if rel in seen: continue
+            if rel in seen:
+                continue
             seen.add(rel)
             try:
                 h = read_air_head(fn)
             except Exception:
                 continue
-            meta = h.get("studio_meta")
-            if not meta:
-                meta = {"category": default_cat, "profile_id": h.get("profile_id", "frame4500x_rtx5090_aio360"),
-                        "c1_modules": [], "custom_plates": []}
+            meta = h.get("studio_meta") or {
+                "category": default_cat,
+                "profile_id": h.get("profile_id", "frame4500x_rtx5090_aio360"),
+                "c1_modules": [],
+                "custom_plates": [],
+            }
             items.append({"id": rel, "h": h, "meta": meta})
     return items
 
@@ -149,23 +136,32 @@ def run_job_thread(req):
     tag = f"studio_{time.strftime('%Y%m%d_%H%M%S')}"
     try:
         pid = req.get("profile_id", "frame4500x_rtx5090_aio360")
+        if pid not in PROFILES:
+            raise ValueError(f"不明なプロファイル: {pid}")
         prof = PROFILES[pid]
         name = re.sub(r"[\x00-\x1f]", " ", str(req.get("name", ""))).strip()[:64] or "カスタム計算"
         dx, t_sec = {"fast": (4.0, 6.0), "fine": (3.0, 8.0), "ultra": (2.5, 10.0)}.get(req.get("grid", "fast"), (4.0, 6.0))
-        rpm_ov = {k: float(v) for k, v in req.get("rpm", {}).items()}
-        dir_ov = {k: int(v) for k, v in req.get("dirs", {}).items()}
-        w_ov = {hid: float(req[k]) for hid, k in (("gpu", "gpu_w"), ("cpu", "cpu_w")) if req.get(k) is not None}
-        room = float(req.get("room", prof.get("ambient_c", 22.0)))
-        mods = [m for m in req.get("c1_modules", []) if m in prof.get("baffle_modules", {})]
-        customs = req.get("custom_plates", [])
+        rpm_ov = {str(k): _fin(v, 0.0, 15000.0, f"RPM({k})") for k, v in (req.get("rpm") or {}).items()}
+        dir_ov = {str(k): (-1 if int(v) < 0 else 1) for k, v in (req.get("dirs") or {}).items()}
+
+        w_ov = {}
+        for k, v in (req.get("watts") or {}).items():
+            w_ov[str(k)] = _fin(v, 0.0, 3000.0, f"発熱({k})")
+        for hid, legacy_k in (("gpu", "gpu_w"), ("cpu", "cpu_w")):
+            if hid not in w_ov and req.get(legacy_k) is not None:
+                w_ov[hid] = _fin(req[legacy_k], 0.0, 3000.0, legacy_k)
+
+        room = _fin(req.get("room", prof.get("ambient_c", 22.0)), -20.0, 60.0, "室温")
+        mods = [m for m in (req.get("c1_modules") or []) if m in prof.get("baffle_modules", {})]
+        raw_customs = req.get("custom_plates") or []
+        plate_prims = _clean_custom_plates(raw_customs)
         prims = []
-        for m in mods: prims.extend(prof["baffle_modules"][m]["primitives"])
-        for idx, cp in enumerate(customs):
-            prims.append({"name": f"custom_{idx+1}", "type": "plate",
-                          "center": [float(cp["x"]), float(cp["y"]), float(cp["z"])],
-                          "width": float(cp["width"]), "length": float(cp["length"]),
-                          "thick": float(cp.get("thick", 2.8)),
-                          "tilt_xz": float(cp.get("tilt_xz", 0)), "tilt_yz": float(cp.get("tilt_yz", 0)), "yaw_xy": float(cp.get("yaw_xy", 0))})
+        for m in mods:
+            prims.extend(prof["baffle_modules"][m]["primitives"])
+        prims.extend(plate_prims)
+
+        if not GPU_EXE.exists():
+            raise RuntimeError(f"GPUソルバーが見つかりません ({GPU_EXE})。先に python solver/build.py を実行してください。")
 
         with LOCK:
             JOB["step_text"] = f"計算格子を生成中 ({dx:g}mm)..."
@@ -204,7 +200,8 @@ def run_job_thread(req):
         out_s, err_s = proc.communicate()
         with LOCK:
             JOB["proc"] = None
-            if JOB["cancel"]: JOB["state"] = "stopped"; JOB["t1"] = time.time(); return
+            if JOB["cancel"]:
+                JOB["state"] = "stopped"; JOB["t1"] = time.time(); return
         if proc.returncode != 0:
             raise RuntimeError((err_s or out_s)[-400:])
 
@@ -212,13 +209,19 @@ def run_job_thread(req):
         o = analyze_profile(prof, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir)
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
         air_name = f"{tag}.air"
+        clean_custom_meta = [
+            {"x": p["center"][0], "y": p["center"][1], "z": p["center"][2],
+             "width": p["width"], "length": p["length"], "thick": p["thick"],
+             "tilt_xz": p["tilt_xz"], "tilt_yz": p["tilt_yz"], "yaw_xy": p["yaw_xy"]}
+            for p in plate_prims
+        ]
         meta = {
             "category": "ユーザー計算結果", "profile_id": pid,
             "Thx_gpu": round(o["Thx_gpu"], 2), "Tvrm": round(o["Tvrm"], 2),
             "Tmem": round(o["Tmem"], 2), "Tpch": round(o["Tpch"], 2),
             "Tcase_avg": round(o["Tcase_avg"], 2), "noise_db": o["noise_db"], "sum_rpm": o["sum_rpm"],
-            "fan_flows": {f: round(o["Q_" + f], 1) for f in F},
-            "c1_modules": mods, "custom_plates": customs, "warnings": I["warnings"],
+            "fan_flows": {f["id"]: round(o.get("Q_" + f["id"], 0.0), 1) for f in prof["fans"]},
+            "c1_modules": mods, "custom_plates": clean_custom_meta, "warnings": I["warnings"],
         }
         export_air_profile(RESULTS_DIR / air_name, name, prof, r, c, X, Y, Z, o, used_rpm, used_dir,
                            {k: v["watts"] for k, v in hx_meta.items()}, room=room, studio_meta=meta)
@@ -229,68 +232,80 @@ def run_job_thread(req):
             JOB.update(state="fail", error=str(e), t1=time.time())
     finally:
         for tf in RUNS_DIR.glob(tag + ".*"):
-            try: tf.unlink()
-            except OSError: pass
+            try:
+                tf.unlink()
+            except OSError:
+                pass
 
 
 def export_stl_for_profile(pid, mods, customs):
+    if pid not in PROFILES:
+        raise ValueError(f"不明なプロファイル: {pid}")
     prof = PROFILES[pid]
-    prims = []
-    for m in (mods or []):
-        if m in prof.get("baffle_modules", {}): prims.extend(prof["baffle_modules"][m]["primitives"])
-    for idx, cp in enumerate(customs or []):
-        prims.append({"name": f"custom_{idx+1}", "type": "plate",
-                      "center": [float(cp["x"]), float(cp["y"]), float(cp["z"])],
-                      "width": float(cp["width"]), "length": float(cp["length"]),
-                      "thick": float(cp.get("thick", 2.8)),
-                      "tilt_xz": float(cp.get("tilt_xz", 0)), "tilt_yz": float(cp.get("tilt_yz", 0)), "yaw_xy": float(cp.get("yaw_xy", 0))})
-    if not prims: raise ValueError("整流板が選択されていません")
-    tris = np.asarray(primitives_to_tris(prims), dtype=np.float64)
-    v0, v1, v2 = tris[:,0], tris[:,1], tris[:,2]
-    nrm = np.cross(v1 - v0, v2 - v0); ln = np.linalg.norm(nrm, axis=1, keepdims=True)
-    ok = ln[:,0] > 1e-9; tris, nrm = tris[ok], nrm[ok] / ln[ok]
-    STL_DIR.mkdir(parents=True, exist_ok=True)
-    fn = STL_DIR / f"{pid}_baffles_{time.strftime('%Y%m%d_%H%M%S')}.stl"
-    with open(fn, "wb") as f:
-        f.write(b"OpenAirflow Studio Baffles".ljust(80, b" "))
-        f.write(struct.pack("<I", len(tris)))
-        for n, t in zip(nrm, tris):
-            f.write(struct.pack("<12fH", float(n[0]), float(n[1]), float(n[2]),
-                                float(t[0,0]), float(t[0,1]), float(t[0,2]),
-                                float(t[1,0]), float(t[1,1]), float(t[1,2]),
-                                float(t[2,0]), float(t[2,1]), float(t[2,2]), 0))
-    return fn
+    clean_plates = [
+        {"x": p["center"][0], "y": p["center"][1], "z": p["center"][2],
+         "width": p["width"], "length": p["length"], "thick": p["thick"],
+         "tilt_xz": p["tilt_xz"], "tilt_yz": p["tilt_yz"], "yaw_xy": p["yaw_xy"]}
+        for p in _clean_custom_plates(customs)
+    ]
+    out_dir = STL_DIR / f"{pid}_{time.strftime('%Y%m%d_%H%M%S')}"
+    return export_printable_stl_kit(out_dir, prof, mod_ids=mods, custom_plates=clean_plates, max_bed_mm=210.0)
 
 
 def make_handler(port):
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
     class H(BaseHTTPRequestHandler):
-        def log_message(self, *a): pass
+        def log_message(self, *a):
+            pass
+
         def send_data(self, body, mime="application/json; charset=utf-8", code=200):
             if not isinstance(body, (bytes, bytearray)):
                 body = json.dumps(body, ensure_ascii=False, default=float).encode("utf-8")
-            self.send_response(code); self.send_header("Content-Type", mime)
-            self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "no-store")
-            self.end_headers(); self.wfile.write(body)
+            self.send_response(code)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _check_local_origin(self):
+            host = (self.headers.get("Host") or "").lower()
+            if host and host not in allowed_hosts:
+                return False
+            origin = (self.headers.get("Origin") or "").lower()
+            if origin and origin not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}:
+                return False
+            return True
 
         def do_GET(self):
+            if not self._check_local_origin():
+                return self.send_data({"error": "forbidden origin"}, code=403)
             SEEN[0] = time.time()
             p = self.path.split("?")[0]
-            if p == "/": return self.send_data((UI_DIR / "studio.html").read_bytes(), "text/html; charset=utf-8")
-            if p == "/api/hello": return self.send_data({"app": "open-airflow-studio", "version": "2.1"})
+            if p == "/":
+                return self.send_data((UI_DIR / "studio.html").read_bytes(), "text/html; charset=utf-8")
+            if p == "/api/hello":
+                return self.send_data({"app": "open-airflow-studio", "version": "1.2"})
             if p == "/api/profiles":
                 return self.send_data({
                     pid: {
                         "id": pr["id"], "name": pr["name"], "description": pr.get("description", ""),
+                        "cooling": detect_cooling_mode(pr),
                         "ambient_c": pr.get("ambient_c", 22.0), "interior": pr["interior"],
                         "fans": pr["fans"], "labels": pr.get("labels", []),
                         "baffle_meshes": BAFFLE_MESH_CACHE[pid],
-                        "watts": {z["hx"]["id"]: z["hx"]["watts"] for z in pr.get("porous_zones", []) if "hx" in z},
+                        "watts": {
+                            **{z["hx"]["id"]: z["hx"]["watts"] for z in pr.get("porous_zones", []) if "hx" in z},
+                        },
                     } for pid, pr in PROFILES.items()
                 })
             m = re.fullmatch(r"/api/mesh/([A-Za-z0-9_-]+)", p)
             if m and m[1] in MESH_CACHE:
                 return self.send_data(MESH_CACHE[m[1]])
-            if p == "/api/list": return self.send_data(list_all_results())
+            if p == "/api/list":
+                return self.send_data(list_all_results())
             if p == "/api/job":
                 with LOCK:
                     r = JOB["state"] == "run"
@@ -305,43 +320,104 @@ def make_handler(port):
             self.send_data({"error": "not found"}, code=404)
 
         def do_POST(self):
+            if not self._check_local_origin():
+                return self.send_data({"error": "forbidden origin"}, code=403)
             SEEN[0] = time.time()
             try:
                 n = int(self.headers.get("Content-Length") or 0)
-                data = json.loads(self.rfile.read(n).decode("utf-8")) if 0 < n < 500_000 else {}
+                if n <= 0 or n >= 500_000:
+                    data = {}
+                else:
+                    data = json.loads(self.rfile.read(n).decode("utf-8"))
                 if self.path == "/api/run":
                     with LOCK:
-                        if JOB["state"] == "run": return self.send_data({"error": "他の計算が実行中です"}, code=409)
-                        JOB.update(state="run", name=data.get("name", "計算"), progress=1.0, step_text="準備中...", saved=None, error="", t0=time.time(), t1=0.0, cancel=False)
+                        if JOB["state"] == "run":
+                            return self.send_data({"error": "他の計算が実行中です"}, code=409)
+                        JOB.update(state="run", name=data.get("name", "計算"), progress=1.0, step_text="準備中...",
+                                   saved=None, error="", t0=time.time(), t1=0.0, cancel=False)
                     threading.Thread(target=run_job_thread, args=(data,), daemon=True).start()
                     return self.send_data({"ok": True})
                 if self.path == "/api/stop":
                     with LOCK:
                         JOB["cancel"] = True
-                        if JOB["proc"] and JOB["proc"].poll() is None: JOB["proc"].terminate()
+                        if JOB["proc"] and JOB["proc"].poll() is None:
+                            JOB["proc"].terminate()
                     return self.send_data({"ok": True})
                 if self.path == "/api/export_stl":
-                    fn = export_stl_for_profile(data.get("profile_id", "frame4500x_rtx5090_aio360"),
-                                                data.get("c1_modules", []), data.get("custom_plates", []))
-                    return self.send_data({"ok": True, "path": str(fn)})
+                    res = export_stl_for_profile(data.get("profile_id", "frame4500x_rtx5090_aio360"),
+                                                 data.get("c1_modules", []), data.get("custom_plates", []))
+                    return self.send_data({"ok": True, "path": res["dir"], "count": len(res["parts"]), "parts": res["parts"]})
+                if self.path == "/api/reload_profiles":
+                    reload_profiles()
+                    return self.send_data({"ok": True, "profiles": list(PROFILES.keys())})
                 self.send_data({"error": "not found"}, code=404)
             except Exception as e:
+                with LOCK:
+                    if self.path == "/api/run" and JOB["state"] == "run" and JOB["proc"] is None:
+                        JOB.update(state="idle")
                 self.send_data({"error": str(e)}, code=400)
     return H
 
 
-def main():
-    no_open = "--no-open" in sys.argv
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), make_handler(PORT))
-    srv.daemon_threads = True
-    url = f"http://127.0.0.1:{PORT}/"
-    print(f"OpenAirflow Studio running at {url}", flush=True)
+def open_window(url, app_mode=False):
+    if app_mode and os.name == "nt":
+        import winreg
+        for reg_path in (
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+        ):
+            try:
+                exe = winreg.QueryValue(winreg.HKEY_LOCAL_MACHINE, reg_path)
+                if exe and Path(exe).exists():
+                    subprocess.Popen([exe, f"--app={url}", "--window-size=1460,920"])
+                    return
+            except OSError:
+                pass
+    webbrowser.open(url)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    no_open = "--no-open" in argv
+    app_mode = "--app-window" in argv
+    port = DEFAULT_PORT
+    if "--port" in argv:
+        idx = argv.index("--port")
+        if idx + 1 < len(argv):
+            port = int(argv[idx + 1])
+
+    srv = None
+    chosen = port
+    for p in range(port, port + 20):
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", p), make_handler(p))
+            srv.daemon_threads = True
+            chosen = p
+            break
+        except OSError:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{p}/api/hello", timeout=1.2) as r:
+                    if json.load(r).get("app") == "open-airflow-studio":
+                        if not no_open:
+                            open_window(f"http://127.0.0.1:{p}/", app_mode=app_mode)
+                        return 0
+            except Exception:
+                pass
+    if not srv:
+        print("No free port available", file=sys.stderr)
+        return 1
+
+    url = f"http://127.0.0.1:{chosen}/"
+    print(f"OpenAirflow Studio v1.2 running at {url}", flush=True)
     if not no_open:
-        webbrowser.open(url)
+        open_window(url, app_mode=app_mode)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        _cleanup_job_proc()
+        srv.server_close()
     return 0
 
 

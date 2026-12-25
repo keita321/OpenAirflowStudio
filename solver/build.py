@@ -8,7 +8,6 @@ from pathlib import Path
 SOLVER_DIR = Path(__file__).resolve().parent
 BIN_DIR = SOLVER_DIR / "bin"
 SRC = SOLVER_DIR / "pc_cfd_gpu.cpp"
-CL = SOLVER_DIR / "lbm_kernel.cl"
 OUT = BIN_DIR / ("pc_cfd_gpu.exe" if os.name == "nt" else "pc_cfd_gpu")
 
 
@@ -24,12 +23,16 @@ def main():
     except ImportError:
         pass
     if not compilers:
-        sys.exit("No C++ compiler found (install g++, clang++, or `pip install ziglang`).")
+        sys.exit(
+            "No C++ compiler found.\n"
+            "Easiest zero-setup fix on Windows/Linux/macOS: `pip install ziglang` and re-run `python solver/build.py`."
+        )
 
     for cmd in compilers:
         print("Building with:", " ".join(cmd), flush=True)
         if subprocess.run(cmd).returncode == 0:
-            shutil.copy2(CL, BIN_DIR / "lbm_kernel.cl")
+            # Remove any duplicate bin/lbm_kernel.cl so solver/lbm_kernel.cl is the single source of truth
+            (BIN_DIR / "lbm_kernel.cl").unlink(missing_ok=True)
             print(f"Build succeeded -> {OUT}")
             return 0
     sys.exit("Build failed. See the compiler output above.")

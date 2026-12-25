@@ -7,35 +7,40 @@ All temperatures are °C above room air. Everything on this page can be reproduc
 | Part | Treatment | File |
 |---|---|---|
 | Air flow | D3Q19 regularized LBM with body force, Smagorinsky LES (Cs = 0.17), half-way bounce-back walls | `solver/lbm_kernel.cl` |
-| Fans | Actuator disk: quadratic P-Q curve scaled with rpm (Q ~ n, P ~ n²), rotor loss factor `kex` from the virtual test bench, swirl with a blade efficiency of 0.55 | `update_fans_gpu` |
-| Filters, meshes, fins, cables | Darcy-Forchheimer resistance per axis; perforated plates after Idelchik | `studio/profile_engine.py` |
-| Heat transport | Van Leer TVD finite volumes, turbulent Prandtl number 0.85, Boussinesq buoyancy | `temp_step` |
-| GPU heatsink, radiator, CPU tower | One temperature per exchanger. `ua` is the conductance at the core speed `u_ref`; locally it follows (u/u_ref)^0.5, so slower fans also cool worse | `update_hx_gpu` |
+| Fans | Actuator disk: quadratic P-Q curve scaled with rpm (Q ~ n, P ~ n²), bench-calibrated rotor loss factor `kex` (thickness-adapted), Rankine-core swirl (blade efficiency 0.55), shell-safe masking | `update_fans_gpu`, `studio/profile_engine.py` |
+| Filters, meshes, fins, cables | 3-axis anisotropic Darcy-Forchheimer resistance (`L` scalar, 3-axis vector, or auto box span); perforated plates after Idelchik | `studio/profile_engine.py` |
+| Heat transport | Mass-flux-consistent 2nd-order Van Leer TVD finite volumes (`msub=2`, positivity guard), turbulent Prandtl number 0.85, Boussinesq buoyancy | `temp_step` |
+| GPU heatsink, radiator, CPU tower | Semi-implicit backward-Euler lumped exchanger (up to 24 HX slots). `ua` is the conductance at core speed `u_ref`; locally scales as `(u/u_ref)^0.5` | `update_hx_gpu`, `temp_step` |
 | VRM, memory, chipset | Declared loss, released where air moves past the part | `components` in the profile |
 | Case panels | Heat loss to the room, U = 4 W/m²K | `wall_U` |
+| 3D-printable baffles | Unified Catmull-Rom spline & 3-axis Euler geometry for CFD voxelizer, WebGL2 preview, and 2-manifold (`non_manifold=0`) split STL kits | `studio/stl_builder.py` |
 
 The time step is `dx / us`. `us` is at least 40 m/s and rises automatically for fast fans, so the local lattice speed stays in the stable range.
 
 ## Checks
 
-### Solver against known answers (`python tests/run_tests.py`)
+### Solver & geometry against known answers (`python tests/run_tests.py`)
 
 | Case | Reference | Accepted deviation |
 |---|---|---|
-| Laminar channel | exact parabola | 1 % |
-| Screen in a duct, K = 3 and K = 100 | K·ρu²/2 | 3 % |
-| Closed diagonal wall | no flow | 0.15 m³/h |
+| Laminar channel | exact Poiseuille parabola | 1 % |
+| Screen in a duct, K = 3 and K = 100 | `K·ρu²/2` | 3 % |
+| Closed diagonal wall | zero leakage | 0.15 m³/h |
+| Plug-flow duct thermal calorimetry & HX | exact `W/(ṁ·cp)` & `W/UA` | 2.5 % / 0.05 K |
 | Fan, free delivery / loaded | catalogue curve | 3 % / 12 % of Pmax |
-| Three complete PCs | heat / volume balance | 4 % / 3 % |
+| Zero-hub fan swirl stability | Rankine core (no `1/r` blowup) | finite & positive Q |
+| Flush wall-mounted fans & Z-origin invariance | 0 erased filter cells & exact grid invariance | exact |
+| 2-manifold printable STLs (`x/y/z` extrude, splits, M4 flange) | `non_manifold = 0`, `bad_winding = 0`, `<=210mm` | exact |
+| Three complete PCs | heat / volume balance | 4 % / 3 % (observed ~1 %) |
 | Time step halved (`us` 40 → 80, 4 mm) | PSU flow / GPU & coolant | 5 % / 0.9 °C |
 
-All 12 tests pass on NVIDIA RTX 5090 (Windows); core analytical solver tests and full-PC cross-checks also pass on AMD Radeon OpenCL iGPU (`OAF_DEVICE=AMD`, matching NVIDIA main temperatures within 0.04 °C).
+All **18/18 tests** pass on NVIDIA RTX 5090 (Windows); core analytical fluid + thermal calorimetry tests also pass on AMD Radeon OpenCL iGPU (`OAF_DEVICE=AMD`).
 
 The balances only show that nothing is lost inside the calculation. They are not an error against a real PC.
 
 ### Fans (`python scripts/fan_bench.py`)
 
-`kex` is calibrated on free delivery only. The loaded points were not used for calibration. Over three fan sizes, four grids and three loads, the chamber pressure deviates from the catalogue curve by at most 6.8 % of Pmax.
+`kex` is calibrated on free delivery only. The loaded points were not used for calibration. Over three fan sizes, four grids and three loads (36 points), the chamber pressure deviates from the catalogue curve by at most **6.8 % of Pmax**.
 
 ### Grid, time step, room size (`python scripts/convergence.py`)
 
@@ -72,14 +77,14 @@ Working rule for 4 mm and finer: **about ±1.5 °C for GPU intake, GPU fins and 
 - Not modelled: radiation between parts, the inside of the PSU and of drives, heat conduction through the motherboard, pump and coolant dynamics.
 - The noise figure is a fan-law index (50·log10 of rpm), not an acoustic calculation.
 
-To test the model on your PC, run each load for 15–20 minutes, change one thing (for example, turn the rear fan around), measure again, and compare with `scripts/compare_measurement.py` (see [docs/real_pc_calibration.md](./real_pc_calibration.md) for the step-by-step protocol and `--fit-ua` calibration). One operating point is used to fit the chip-to-cooler resistance; only the other points count as evidence.
+To test the model on your PC, run each load for 15–20 minutes, change one thing (for example, turn the rear fan around), measure again, and compare with `scripts/compare_measurement.py` (see [docs/real_pc_calibration.md](./real_pc_calibration.md) for the step-by-step protocol and `--fit-ua` calibration).
 
-## Corrections
+## Release Corrections
 
-Results published before v1.1 are superseded. The main causes were:
-
-1. Body forces (fan thrust, porous resistance, buoyancy) were applied at about half strength.
-2. On coarse grids glass, front panel and thin inner walls could be missing, and the PSU exhaust was blocked.
-3. The solid desk floor (`z = 0`) previously carried an open-boundary flag (`bc4 = 1`), creating an artificial sponge layer inside the under-case desk gap that made PSU intake flow shrink on finer time steps.
-4. The cooler conductance did not depend on fan speed, and heat loss through the panels was missing.
-5. The former "0.3 % error" was a heat balance of one run, not a comparison with measurements.
+- **v1.2**:
+  1. Protected case shell openings (`~c.shell`) during fan voxelization so flush-mounted case fans never erase dust-filter / grille resistance.
+  2. Made `desk_gap` honor arbitrary profile Z-origins (`z_desk = iz0 - desk_gap`).
+  3. Upgraded `temp_step` to mass-flux-consistent Van Leer TVD (`msub=2`), explicit positivity guard, and unconditionally-stable semi-implicit backward-Euler HX/wall exchange (reducing full-PC heat balance error to ~1 %) plus Rankine-core swirl protection (`hub=0` safe) and `HX_MAX=24` slots.
+  4. Unified baffle voxelization, WebGL2 preview, and 2-manifold (`non_manifold=0`) printable STL kit export (`poly_extrude_x/y/z`, L-flanges, 105mm M4 fan-mount holes, `Z=0` flat orientation, `<=210mm` lap-joint splitting) in `studio/stl_builder.py`.
+  5. Completed the interactive 3-axis custom plate UI, air/liquid adaptive labels, per-fan flow telemetry, `scripts/validate_profile.py --calibrate-uref --write`, CSRF/input hardening, and eliminated unused `A5` VRAM/disk I/O.
+- **v1.1**: Fixed half-strength body forces, coarse-grid wall/vent gaps, bottom `bc4=0` desk sponge, velocity-dependent `UA`, panel heat loss, and multi-GPU `OAF_DEVICE` selection.

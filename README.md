@@ -4,7 +4,7 @@
 
 ![OpenAirflow Studio Hero](./docs/hero.jpg)
 
-AIエージェント（Claude Code / Gemini / Codex / Cursor など）と組み合わせることで、**自分のPCケースのモデル化 → ファンの向きと回転数の比較 → 整流板STLの設計**まで進められます。
+AIエージェント（Claude Code / Gemini / Codex / Cursor など）と組み合わせることで、**自分のPCケースのモデル化 → ファンの向きと回転数の比較 → そのまま印刷できる整流板STLキットの設計**まで進められます。
 
 ![BEFORE vs AFTER Airflow](./docs/before_after.jpg)
 
@@ -13,17 +13,18 @@ AIエージェント（Claude Code / Gemini / Codex / Cursor など）と組み�
 ## 主な特徴
 
 - **独自実装のGPU熱流体ソルバー**（`solver/`、MITライセンス）
-  - D3Q19 正則化LBM＋Smagorinsky LES
-  - ファンは静圧と風量の特性曲線（P-Q）と旋回流で表現し、背圧に応じた風量を計算
-  - フィルター、メッシュ、フィンは方向別の圧力損失で表現
-  - 浮力、温度の移流と拡散、風速で変わるヒートシンクの冷却能力、ケース表面からの放熱を計算
-  - RTX 5090 で約 3,900〜4,050 MLUPS（4mm格子・10秒分で約50秒、2.5mm格子・約825万セル・12秒分で約6分半）
-- **3D可視化アプリ**（`studio/`、ブラウザーで動作）
-  - 最大50万粒の流線、温度断面、2つの結果のA/B比較
-  - ファンの向き、回転数、発熱量、整流板を変えて、その場で再計算
-  - 整流板をSTLで書き出し
+  - D3Q19 正則化LBM＋Smagorinsky LES（最大24個の熱交換器／発熱部品に対応）
+  - ファンは静圧と風量の特性曲線（P-Q）とランキン渦コア付き旋回流で表現し、背圧に応じた実風量を計算
+  - フィルター、メッシュ、フィンは3軸方向別の圧力損失（Idelchik多孔質モデル）で表現（壁密着ファンでもフィルター抵抗を厳密保護）
+  - 質量流束整合の2次精度 Van Leer TVD 温度移流拡散、半陰解法による安定な熱交換器・パネル放熱、浮力を計算
+  - RTX 5090 で約 3,300〜4,000 MLUPS（4mm格子・12秒分で約75秒、2.5mm格子・約825万セルで約6〜7分）
+- **3D可視化＆編集アプリ**（`studio/`、ブラウザーで動作）
+  - 最大50万粒の流線、X/Y/Z温度断面、2つの結果のA/B瞬間比較
+  - ファンの向き・回転数・発熱量・**3軸回転対応の自由整流板デザイナー**をUI上で編集して再計算
+  - 各ファンの実風量（`m³/h`）・メモリ/PCH周辺温度・熱/体積収支の詳細テレメトリを表示
+  - **220×220mmプリンター対応の水密（2-manifold）STLキット**を自動分割・ベッド接地（`Z=0`）して一括書き出し（`studio/stl_builder.py`）
 - **PCを1つのJSONで定義**（`profiles/`）
-  - JSONから計算格子と3D表示を自動生成（CADデータ不要）
+  - JSONから計算格子と3D表示を自動生成（CADデータ不要、任意のZ原点・`desk_gap` に対応）
   - 3種類のテンプレート：パノラマケース＋360mm水冷、前面メッシュATX＋空冷、小型mATX＋240mm水冷
 
 ---
@@ -47,8 +48,6 @@ FRAME 4500X、RTX 5090（500W）、Ryzen 9 9950X3D2（131W）、2.5mm格子。�
 再計算：`python scripts/make_showcase.py`
 
 > **これは計算値で、実測値ではありません。** 格子や時間刻みによるばらつきは、GPU吸気・フィン・水温で約±1.5℃、VRMとメモリ周辺の空気で約±3℃です。実機を十分に温めた状態での測定とは、まだ比較していません。確認した内容と限界は [docs/physics_and_validation.md](./docs/physics_and_validation.md) にまとめています。
->
-> 以前掲載していた「GPU吸気 −11.4℃」などの数値は、ファンの推力や抵抗が約半分しか効かない不具合を含んでいたため、差し替えました。
 
 ---
 
@@ -58,7 +57,8 @@ FRAME 4500X、RTX 5090（500W）、Ryzen 9 9950X3D2（131W）、2.5mm格子。�
 # 1. 依存ライブラリをインストール（NumPy と SciPy のみ！）
 pip install -r requirements.txt
 
-# 2. ソルバーをビルド（OpenCL対応GPU用。OpenCL SDKは不要。NVIDIA RTX 5090 / AMD Radeon GPU・Windows で動作確認済み）
+# 2. ソルバーをビルド（OpenCL SDK不要。NVIDIA RTX 5090 / AMD Radeon GPU・Windows で動作確認済み）
+#    ※Windows等で g++ / clang++ がない場合は `pip install ziglang` だけで自動ビルドできます
 python solver/build.py
 
 # 使用するOpenCLデバイスを指定したい場合（任意）
@@ -68,9 +68,12 @@ python solver/build.py
 python studio/server.py
 ```
 
-### CLI から任意のPCプロファイルを計算する
+### CLI から任意のPCプロファイルを検証・計算する
 ```bash
-# 例: 前面メッシュATX空冷テンプレートを4mm格子で計算（約50秒）
+# プロファイルの密閉性・STL水密性を診断し、クーラー基準風速 u_ref を自動較正
+python scripts/validate_profile.py --profile profiles/atx_mesh_aircooled.json --calibrate-uref --write
+
+# 前面メッシュATX空冷テンプレートを4mm格子で計算
 python scripts/run_benchmark.py --profile profiles/atx_mesh_aircooled.json --dx 4 --seconds 10 --tag atx_base
 ```
 
@@ -78,8 +81,8 @@ python scripts/run_benchmark.py --profile profiles/atx_mesh_aircooled.json --dx 
 
 ### 計算を自分で確かめる
 ```bash
-python tests/run_tests.py                                                # 理論解、ファン特性、時間刻み安定性、収支など全12項目の自動テスト
-python scripts/fan_bench.py                                              # 仮想試験機でファンの特性曲線を確認
+python tests/run_tests.py                                                # 流体・熱力学解析解、STL2多様体検証、時間刻み安定性など全18項目の自動テスト
+python scripts/fan_bench.py                                              # 仮想試験機でファンの特性曲線を確認（全36点 最大偏差6.8%）
 python scripts/convergence.py --profile profiles/my_custom_pc.json       # 格子の細かさによる差
 python scripts/compare_measurement.py --profile profiles/my_custom_pc.json --measured my_measurement.json --fit-ua  # 実測比較・ua較正（手順: docs/real_pc_calibration.md）
 ```
@@ -90,9 +93,9 @@ python scripts/compare_measurement.py --profile profiles/my_custom_pc.json --mea
 
 本リポジトリには [AGENTS.md](./AGENTS.md) と [`prompts/`](./prompts/) が同梱されています。お持ちのAIエージェント（Claude Code / Gemini / Codex / Cursor 等）にこのフォルダを開かせ、以下のプロンプトを順に渡してください。寸法や風量にはAIの推定が入るので、わかる値は自分で確認してください。
 
-1. [prompts/01_create_my_pc.md](./prompts/01_create_my_pc.md) — ケース型番・パーツ構成・写真から自分のPC用JSONプロファイルを作成
+1. [prompts/01_create_my_pc.md](./prompts/01_create_my_pc.md) — ケース型番・パーツ構成・写真から自分のPC用JSONプロファイルを作成＆自動較正
 2. [prompts/02_optimize_airflow.md](./prompts/02_optimize_airflow.md) — ファンの向き・回転数・整流板をGPUで比較
-3. [prompts/03_design_baffle_stl.md](./prompts/03_design_baffle_stl.md) — 3Dプリンター（220×220mm対応）で印刷できる水密STLを書き出し
+3. [prompts/03_design_baffle_stl.md](./prompts/03_design_baffle_stl.md) — 3Dプリンター（220×220mm対応・M4ネジ穴・2多様体）でそのまま印刷できるSTLキットを書き出し
 
 ---
 

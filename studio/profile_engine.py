@@ -2,17 +2,19 @@
 OpenAirflow Studio — Universal Profile-Driven CFD & Procedural 3D Mesh Engine (MIT License)
 
 Converts ANY PC case JSON profile (`profiles/*.json`) into:
-  1. High-accuracy 3D LBM CFD grid (solids, anisotropic porous media, Idelchik grilles,
-     actuator-disk P-Q + swirl fans, heat exchangers, 3D-printable curved/flat baffles).
+  1. High-accuracy 3D LBM CFD grid (solids, 3-axis anisotropic porous media, Idelchik grilles,
+     shell-safe actuator-disk P-Q + swirl fans, up to 24 heat exchangers, 3D-printable curved/flat baffles).
   2. 100% original procedural 3D shaded mesh + crisp wireframe edges for WebGL2 visualization
      (zero external CAD / proprietary assets required!).
-  3. Comprehensive all-component thermal metrics, .air 3D export, and watertight STL export.
+  3. Comprehensive all-component thermal metrics, .air 3D export, and 2-manifold printable STL export.
 """
-import base64, copy, gzip, json, math, os, struct, subprocess, time
+import base64, gzip, json, math, os, struct, subprocess, time
 from pathlib import Path
 import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.ndimage import binary_opening, distance_transform_edt, label
+
+from stl_builder import export_printable_stl_kit, primitives_to_tris, rasterize_baffles
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 SOLVER_DIR = ROOT_DIR / "solver"
@@ -22,7 +24,8 @@ KEX_FILE = SOLVER_DIR / "kex_defaults.json"
 RHO_DEFAULT = 1.19
 CP_AIR = 1006.0
 MAXZ = 256
-WALL_CODE0 = 9      # hx[] codes 9..11: air cell touching 1..3 case panels
+HX_MAX = 24
+WALL_CODE0 = 25     # hx[] codes 25..27: air cell touching 1..3 case panels
 WALL_U = 4.0        # W/(m2 K): inside film + 4 mm glass / 1 mm steel + outside film and radiation
 HX_EXP = 0.5        # air-side UA ~ (core speed)^m; developing laminar flow in plate/louvred fins
 
@@ -33,12 +36,18 @@ def load_kex():
     return {}
 
 
-def kex_for(table, kind, dx):
-    """Bench-calibrated rotor loss factor, interpolated between the calibrated grid sizes."""
+def kex_for(table, kind, dx, thick_mm=None):
+    """Bench-calibrated rotor loss factor, interpolated across grid sizes and adapted for non-standard thickness."""
     pts = sorted((float(k.split("@")[1]), float(v)) for k, v in table.items() if k.startswith(kind + "@"))
-    if not pts:
-        return 3.95
-    return float(np.interp(dx, [a for a, _ in pts], [b for _, b in pts]))
+    base = float(np.interp(dx, [a for a, _ in pts], [b for _, b in pts])) if pts else 2.0
+    if thick_mm is None:
+        return base
+    th_ref = 17.5 if kind == "gpu" else 25.0
+    if abs(float(thick_mm) - th_ref) < 0.6:
+        return base
+    # Separate theoretical exit dynamic head (1.0) from discretised rotor shroud loss (base - 1.0)
+    scale = float(np.clip((th_ref / max(float(thick_mm), 8.0)) ** 0.25, 0.75, 1.35))
+    return 1.0 + max(0.2, base - 1.0) * scale
 
 
 def Kperf(sig):
@@ -55,9 +64,20 @@ def centers(n, dx, o):
     return (np.arange(n) - 0.5) * dx + o
 
 
+def _fan_override(ov, fid, grp, default):
+    """Individual fan ID ALWAYS takes precedence over fan group name."""
+    if not ov:
+        return default
+    if fid in ov:
+        return ov[fid]
+    if grp in ov:
+        return ov[grp]
+    return default
+
+
 class Case:
     def __init__(self, nx, ny, nz, dx, us=40.0, nu=1.55e-5, Cs=0.17, gb=0.0334, rho=RHO_DEFAULT,
-                 bc=(1, 1, 1, 1, 1, 1), msub=4, sponge=5, uin=(0, 0, 0), heat=1):
+                 bc=(1, 1, 1, 1, 1, 1), msub=2, sponge=5, uin=(0, 0, 0), heat=1):
         self.sh = (nz, ny, nx)
         self.dx = dx
         self.us = us
@@ -75,15 +95,20 @@ class Case:
         self.hM = []
 
     def zone(self, K=(0, 0, 0), L=None, D=(0, 0, 0), fan=-1):
-        L = L or self.dx
+        if L is None:
+            Lv = [self.dx, self.dx, self.dx]
+        elif isinstance(L, (list, tuple, np.ndarray)):
+            Lv = [max(float(v), 1e-6) for v in L]
+        else:
+            Lv = [max(float(L), 1e-6)] * 3
         dt = self.dx / self.us
-        C = [k / 2.0 / L * self.dx for k in K]
-        d = [x * dt for x in D]
+        C = [float(k) / 2.0 / l_i * self.dx for k, l_i in zip(K, Lv)]
+        d = [float(x) * dt for x in D]
         self.zones.append((C, d, fan))
-        assert len(self.zones) <= MAXZ
+        assert len(self.zones) <= MAXZ, f"at most {MAXZ} porous/fan zones"
         return len(self.zones) - 1
 
-    def fan(self, mask, c, n, Qmax, Pmax, a=0.55, kex=4.0, rpm=0, eta=0.55, sgn=-1):
+    def fan(self, mask, c, n, Qmax, Pmax, a=0.55, kex=2.0, rpm=0, eta=0.55, sgn=-1):
         ax = int(np.argmax(np.abs(n)))
         prof = mask.sum(axis=tuple(i for i in range(3) if i != 2 - ax))
         area = float(prof[prof > 0].mean()) * self.dx ** 2
@@ -96,7 +121,7 @@ class Case:
 
     def exch(self, mask, W, hv, u_ref=0.0, m=HX_EXP):
         """u_ref > 0: local conductance scales with (|u|/u_ref)^m; u_ref = 0: constant."""
-        assert len(self.hW) < 8, "at most 8 heat exchangers"
+        assert len(self.hW) < HX_MAX, f"at most {HX_MAX} heat exchangers"
         self.hW.append(float(W))
         self.hV.append(float(hv))
         self.hU.append(float(u_ref))
@@ -106,7 +131,7 @@ class Case:
     def write(self, fn):
         self.hd[3] = len(self.fans)
         self.hd[12] = len(self.hW)
-        self.hd[13] = 1
+        self.hd[13] = 2  # format v2: 24 HX slots + WALL_CODE0=25
         assert len(self.fans) <= 32, "at most 32 fans"
         with open(fn, "wb") as f:
             f.write(struct.pack("16i", *self.hd))
@@ -122,23 +147,42 @@ class Case:
             f.write(self.q.tobytes())
             f.write(self.hx.tobytes())
             for a in (self.hW, self.hV, self.hU, self.hM):
-                f.write(struct.pack("8d", *(a + [0.0] * (8 - len(a)))))
+                f.write(struct.pack(f"{HX_MAX}d", *(a + [0.0] * (HX_MAX - len(a)))))
 
 
 def read_out(fn, rho=RHO_DEFAULT):
-    with open(fn, "rb") as b:
-        nx, ny, nz = struct.unpack("3i", b.read(12))
-        nav, us, dx, ho = struct.unpack("4d", b.read(32))
-        qa = np.frombuffer(b.read(256), dtype=np.float64).copy()
-        a = [np.frombuffer(b.read(4 * nx * ny * nz), np.float32).reshape(nz, ny, nx).copy() for _ in range(6)]
-        tr = np.frombuffer(b.read(144), np.float64) if b.read(4) == b"OAF2" else np.zeros(18)
+    raw = Path(fn).read_bytes()
+    nx, ny, nz = struct.unpack_from("3i", raw, 0)
+    nav, us, dx, ho = struct.unpack_from("4d", raw, 12)
+    qa = np.frombuffer(raw, dtype=np.float64, count=32, offset=44).copy()
+    N = nx * ny * nz
+    off5 = 300 + 5 * 4 * N
+    if len(raw) >= off5 + 404 and raw[off5:off5 + 4] == b"OAF3":
+        a = [np.frombuffer(raw, np.float32, count=N, offset=300 + i * 4 * N).reshape(nz, ny, nx).copy() for i in range(5)]
+        tr = np.frombuffer(raw, np.float64, count=50, offset=off5 + 4).copy()
+        hxT, hxUA = tr[2:26].copy(), tr[26:50].copy()
+    else:
+        a = [np.frombuffer(raw, np.float32, count=N, offset=300 + i * 4 * N).reshape(nz, ny, nx).copy() for i in range(6)]
+        off6 = 300 + 6 * 4 * N
+        tr = np.frombuffer(raw, np.float64, count=18, offset=off6 + 4).copy() if raw[off6:off6 + 4] == b"OAF2" else np.zeros(18)
+        hxT, hxUA = np.pad(tr[2:10], (0, 16)), np.pad(tr[10:18], (0, 16))
     return dict(u=[a[0] * us, a[1] * us, a[2] * us], p=a[3] * us * us / 3.0 * rho,
-                T=a[4], s2=a[5] * us * us, Q=qa * 3600.0, ho=ho, dx=dx, nav=nav,
-                vin=float(tr[0]), vout=float(tr[1]), hxT=tr[2:10].copy(), hxUA=tr[10:18].copy())
+                T=a[4], Q=qa * 3600.0, ho=ho, dx=dx, nav=nav,
+                vin=float(tr[0]), vout=float(tr[1]), hxT=hxT, hxUA=hxUA)
 
 
 def load_profile(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def detect_cooling_mode(profile):
+    """Detect 'liquid' (AIO/radiator) vs 'air' (tower air cooler) from profile metadata or porous zone names."""
+    if profile.get("cooling"):
+        return str(profile["cooling"]).lower()
+    names = " ".join(p.get("name", "").lower() for p in profile.get("porous_zones", []))
+    if "rad" in names or profile.get("hoses"):
+        return "liquid"
+    return "air"
 
 
 def calc_profile_noise(profile, rpm_overrides=None):
@@ -149,7 +193,7 @@ def calc_profile_noise(profile, rpm_overrides=None):
     for f in profile["fans"]:
         if f.get("exclude_from_case_noise"):
             continue
-        r = float(rpm_ov.get(f["group"], rpm_ov.get(f["id"], f["rpm"])))
+        r = float(_fan_override(rpm_ov, f["id"], f["group"], f["rpm"]))
         sum_rpm += r
         if r > 10.0 and f.get("noise_db", 0) > 0:
             e += 10.0 ** ((f["noise_db"] + 50.0 * math.log10(r / f["rpm0"])) / 10.0)
@@ -157,48 +201,7 @@ def calc_profile_noise(profile, rpm_overrides=None):
 
 
 def apply_baffles(c, x, y, z, dx, baffles, interior):
-    baffle_mask = np.zeros_like(c.fl, dtype=bool)
-    min_th = max(2.4, dx * 1.15)
-    ix, iy, iz = interior["x"], interior["y"], interior["z"]
-    inside = (x > ix[0] - 1) & (x < ix[1] + 1) & (y > iy[0] - 1) & (y < iy[1] + 1) & (z > iz[0] - 1) & (z < iz[1] + 1)
-    for b in (baffles or []):
-        tp = b["type"]
-        th = max(float(b.get("thick", 2.8)), min_th)
-        m = np.zeros_like(c.fl, dtype=bool)
-        if tp == "box":
-            x0, x1, y0, y1, z0, z1 = b["box"]
-            if x1 - x0 < min_th: mid = 0.5*(x0+x1); x0, x1 = mid-0.5*min_th, mid+0.5*min_th
-            if y1 - y0 < min_th: mid = 0.5*(y0+y1); y0, y1 = mid-0.5*min_th, mid+0.5*min_th
-            if z1 - z0 < min_th: mid = 0.5*(z0+z1); z0, z1 = mid-0.5*min_th, mid+0.5*min_th
-            m = (x >= x0) & (x <= x1) & (y >= y0) & (y <= y1) & (z >= z0) & (z <= z1)
-        elif tp == "plate":
-            cx_, cy_, cz_ = b["center"]
-            w, l = float(b["width"]), float(b["length"])
-            dx_, dy_, dz_ = x - cx_, y - cy_, z - cz_
-            for ang_k, pair in [("yaw_xy", 0), ("tilt_yz", 1), ("tilt_xz", 2)]:
-                ang = math.radians(float(b.get(ang_k, 0.0)))
-                if ang != 0.0:
-                    ca, sa = math.cos(ang), math.sin(ang)
-                    if pair == 0: dx_, dy_ = dx_*ca + dy_*sa, -dx_*sa + dy_*ca
-                    elif pair == 1: dy_, dz_ = dy_*ca + dz_*sa, -dy_*sa + dz_*ca
-                    else: dx_, dz_ = dx_*ca + dz_*sa, -dx_*sa + dz_*ca
-            m = (np.abs(dx_) <= w / 2.0) & (np.abs(dy_) <= l / 2.0) & (np.abs(dz_) <= th / 2.0)
-        elif tp.startswith("poly_extrude_"):
-            axis = tp[-1]
-            if axis == "y": pts = b["pts_xz"]; u, v, wc = x, z, y; w0, w1 = b["y_range"]
-            elif axis == "z": pts = b["pts_xy"]; u, v, wc = x, y, z; w0, w1 = b["z_range"]
-            else: pts = b["pts_yz"]; u, v, wc = y, z, x; w0, w1 = b["x_range"]
-            in_w = (wc >= w0) & (wc <= w1)
-            for (u0, v0), (u1, v1) in zip(pts[:-1], pts[1:]):
-                du, dv = u1 - u0, v1 - v0
-                L2 = du * du + dv * dv + 1e-12
-                t = np.clip(((u - u0) * du + (v - v0) * dv) / L2, 0.0, 1.0)
-                m |= in_w & (np.hypot(u - (u0 + t * du), v - (v0 + t * dv)) <= th / 2.0)
-        m &= inside & (c.hx == 0) & ~c.shell
-        c.fl[m] = 1
-        c.zn[m] = 0
-        baffle_mask |= m
-    return baffle_mask
+    return rasterize_baffles(c, x, y, z, dx, baffles, interior)
 
 
 def auto_us(profile, rpm_overrides=None):
@@ -206,8 +209,9 @@ def auto_us(profile, rpm_overrides=None):
     the lattice sound speed, so strong fans get a proportionally shorter time step."""
     ov, v = rpm_overrides or {}, 0.0
     for f in profile["fans"]:
-        r = float(ov.get(f["group"], ov.get(f["id"], f["rpm"])))
-        v = max(v, float(f["qmax"]) / 3600.0 * r / float(f["rpm0"]) / (math.pi / 4e6 * (f["bore"] ** 2 - f["hub"] ** 2)))
+        r = float(_fan_override(ov, f["id"], f["group"], f["rpm"]))
+        area_m2 = max(1e-5, math.pi / 4e6 * (float(f["bore"]) ** 2 - float(f["hub"]) ** 2))
+        v = max(v, float(f["qmax"]) / 3600.0 * r / max(1.0, float(f["rpm0"])) / area_m2)
     return max(40.0, 13.0 * v)
 
 
@@ -217,19 +221,22 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
     KEX = load_kex()
     rho = float(profile.get("rho", RHO_DEFAULT))
     I_box = profile["interior"]
-    ix0, ix1 = I_box["x"]; iy0, iy1 = I_box["y"]; iz0, iz1 = I_box["z"]
-    pad = max(float(profile.get("room_margin", 60.0)), 10 * dx)     # air around the case [mm]
-    desk_gap = float(profile.get("desk_gap", 23.0))
-    box = ((ix0 - pad, ix1 + pad), (iy0 - pad, iy1 + pad), (0.0, iz1 + pad + 35.0))
+    ix0, ix1 = [float(v) for v in I_box["x"]]
+    iy0, iy1 = [float(v) for v in I_box["y"]]
+    iz0, iz1 = [float(v) for v in I_box["z"]]
+    pad = max(float(profile.get("room_margin", 60.0)), 10 * dx)
+    desk_gap = max(0.0, float(profile.get("desk_gap", 23.0)))
+    z_desk = iz0 - desk_gap
+    box = ((ix0 - pad, ix1 + pad), (iy0 - pad, iy1 + pad), (z_desk, iz1 + pad + 35.0))
     o = [b[0] for b in box]
     n = [int(round((b[1] - b[0]) / dx)) + 2 for b in box]
     X, Y, Z = [centers(n[i], dx, o[i]) for i in range(3)]
-    c = Case(*n, dx * 1e-3, us=us or auto_us(profile, rpm_overrides), Cs=0.17, gb=0.0334, rho=rho, bc=(1, 1, 1, 1, 0, 1), heat=1, sponge=5)
+    c = Case(*n, dx * 1e-3, us=us or auto_us(profile, rpm_overrides), Cs=0.17, gb=0.0334, rho=rho,
+             bc=(1, 1, 1, 1, 0, 1), msub=2, heat=1, sponge=5)
     x, y, z = np.meshgrid(Z, Y, X, indexing="ij")[::-1]
     d = dx * 1e-3
 
     def B(b):
-        # half-open, so boxes that touch in the profile also touch on the grid (no one-cell slits)
         return (x >= b[0]) & (x < b[1]) & (y >= b[2]) & (y < b[3]) & (z >= b[4]) & (z < b[5])
 
     def sheet(ax, at, m):
@@ -249,8 +256,6 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         c.zn[m] = c.zone(K=kv, L=L, D=dv)
 
     def solid(b):
-        """Cells of a solid box. A plate thinner than one cell still gets one full layer
-        (otherwise walls, brackets and shroud panels silently vanish on coarse grids)."""
         idx = []
         for A, lo, hi in ((X, b[0], b[1]), (Y, b[2], b[3]), (Z, b[4], b[5])):
             k = np.where((A >= lo) & (A < hi))[0]
@@ -258,7 +263,6 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         return np.ix_(idx[2], idx[1], idx[0])
 
     def walls_around(b, solids):
-        """Outermost cell layer of every solid that reaches past box b: hollowing a part out must leave its thin walls."""
         keep = np.zeros(c.sh, bool)
         for s in solids:
             sb, ix = s["box"], solid(s["box"])
@@ -271,8 +275,7 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
                         keep[np.ix_(*t)] = True
         return keep
 
-    # 1. Outer Case Shell (with optional curved glass front-left corner).
-    # Panels are placed by cell index, so all six exist and meet at every grid size.
+    # 1. Outer Case Shell
     near = lambda A, v: int(np.argmin(np.abs(A - v)))
     kx, ky, kz = [(near(A, lo), near(A, hi)) for A, (lo, hi) in ((X, (ix0, ix1)), (Y, (iy0, iy1)), (Z, (iz0, iz1)))]
     hull = (slice(kz[0], kz[1] + 1), slice(ky[0], ky[1] + 1), slice(kx[0], kx[1] + 1))
@@ -296,14 +299,33 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         c.shell[ring] = True
         inner[ring] = False
     c.fl[c.shell] = 1
-    I = {"openings": [], "warnings": []}
+    I = {"openings": [], "warnings": [], "z_desk": z_desk}
 
-    # Desk feet & desk surface
+    # Validate override keys up front so typos never fail silently
+    valid_fan_keys = {f["id"] for f in profile.get("fans", [])} | {f["group"] for f in profile.get("fans", [])}
+    for kind_lbl, ov_map in (("fan rpm", rpm_overrides), ("fan dir", dir_overrides)):
+        for k in (ov_map or {}):
+            if k not in valid_fan_keys:
+                I["warnings"].append(f"unknown {kind_lbl} override key '{k}' (valid: {sorted(valid_fan_keys)})")
+    valid_watt_keys = (
+        {pz["hx"]["id"] for pz in profile.get("porous_zones", []) if "hx" in pz}
+        | {hs["id"] for hs in profile.get("heat_sources", [])}
+        | {cp["id"] for cp in profile.get("components", [])}
+    )
+    for k in (watts_overrides or {}):
+        if k not in valid_watt_keys:
+            I["warnings"].append(f"unknown watts override key '{k}' (valid: {sorted(valid_watt_keys)})")
+
+    # Desk feet & desk surface (works identically regardless of Z origin!)
     c.fl[0] = 1
     if desk_gap > 0:
-        for fx in (ix0 + 18, ix1 - 18):
-            for fy in (iy0 + 25, iy1 - 25):
-                c.fl[B([fx - 12, fx + 12, fy - 15, fy + 15, 0, iz0])] = 1
+        fx_in = min(18.0, 0.2 * (ix1 - ix0))
+        fy_in = min(25.0, 0.2 * (iy1 - iy0))
+        fw_x = min(12.0, 0.65 * fx_in)
+        fw_y = min(15.0, 0.60 * fy_in)
+        for fx in (ix0 + fx_in, ix1 - fx_in):
+            for fy in (iy0 + fy_in, iy1 - fy_in):
+                c.fl[B([fx - fw_x, fx + fw_x, fy - fw_y, fy + fw_y, z_desk, iz0]) & ~c.shell] = 1
 
     # 2. Shell Openings & Dust Filters (Idelchik porous model)
     kf, df = Klin(1.5, 1.2, rho)
@@ -335,7 +357,7 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         c.fl[B(v["box"]) & ~walls_around(v["box"], profile.get("solids", []))] = 0
     for s in profile.get("late_solids", []):
         c.fl[solid(s["box"])] = 1
-    c.fl[c.shell] = shell0      # parts next to a panel must neither plug its vents nor cut new holes
+    c.fl[c.shell] = shell0
     for hose in profile.get("hoses", []):
         w = np.asarray(hose["pts"], float)
         rad = float(hose.get("radius", 6.3))
@@ -346,20 +368,28 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
             if min(map(len, a_i)):
                 sl = np.ix_(a_i[2], a_i[1], a_i[0])
                 r2 = (x[sl] - pt[0]) ** 2 + (y[sl] - pt[1]) ** 2 + (z[sl] - pt[2]) ** 2
-                c.fl[sl] = np.where(r2 < rad ** 2, 1, c.fl[sl])
+                c.fl[sl] = np.where((r2 < rad ** 2) & ~c.shell[sl], 1, c.fl[sl])
 
-    # 4. Porous Media & Heat Exchangers (GPU fins, AIO radiator, air-cooler fins, cables)
+    # 4. Porous Media & Heat Exchangers (supports 3-axis L=[Lx,Ly,Lz] or automatic box thickness!)
     w_ov = watts_overrides or {}
     hx_meta = {}
     total_W = 0.0
     for pz in profile.get("porous_zones", []):
-        m = B(pz["box"]) & ~c.shell
+        bx = pz["box"]
+        m = B(bx) & ~c.shell
         if pz.get("clear_solid", True):
-            c.fl[m & ~walls_around(pz["box"], profile.get("solids", []))] = 0
+            c.fl[m & ~walls_around(bx, profile.get("solids", []))] = 0
         m = m & (c.fl == 0)
         if not m.any():
             continue
-        c.zn[m] = c.zone(K=tuple(pz["K"]), L=float(pz["L"]), D=tuple(pz["D"]))
+        raw_L = pz.get("L", "auto")
+        if raw_L is None or raw_L == "auto":
+            L_val = [(bx[1] - bx[0]) * 1e-3, (bx[3] - bx[2]) * 1e-3, (bx[5] - bx[4]) * 1e-3]
+        elif isinstance(raw_L, (list, tuple)):
+            L_val = [float(v) for v in raw_L]
+        else:
+            L_val = float(raw_L)
+        c.zn[m] = c.zone(K=tuple(pz["K"]), L=L_val, D=tuple(pz["D"]))
         if "hx" in pz:
             hx_id = pz["hx"]["id"]
             W_val = float(w_ov.get(hx_id, pz["hx"]["watts"]))
@@ -370,11 +400,11 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
             total_W += W_val
         I[pz["name"]] = m
 
-    # 5. Custom 3D-Printable Baffles
+    # 5. Custom 3D-Printable Baffles (unified spline & 3-axis rotation math!)
     if baffles:
         I["baffle"] = apply_baffles(c, x, y, z, dx, baffles, I_box)
 
-    # 6. Fans (all reversible centered in-housing!)
+    # 6. Fans (shell-protected: flush-mounted case fans NEVER erase c.shell dust filters or punch panel holes!)
     rpm_ov = rpm_overrides or {}
     dir_ov = dir_overrides or {}
     F = []
@@ -383,8 +413,8 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
     P_grid = (x, y, z)
     for f in profile["fans"]:
         fid, grp = f["id"], f["group"]
-        r_val = float(rpm_ov.get(grp, rpm_ov.get(fid, f["rpm"])))
-        d_val = int(dir_ov.get(grp, dir_ov.get(fid, f["dir"])))
+        r_val = float(_fan_override(rpm_ov, fid, grp, f["rpm"]))
+        d_val = int(_fan_override(dir_ov, fid, grp, f["dir"]))
         used_rpm[fid] = r_val
         used_dir[fid] = d_val
         ax = int(f["axis"])
@@ -393,16 +423,19 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         o2 = [i for i in range(3) if i != ax]
         dist = [P_grid[i] - ctr[i] for i in range(3)]
         rad = np.hypot(dist[o2[0]], dist[o2[1]])
-        lay = np.abs(dist[ax]) <= th / 2.0
+        lay = (np.abs(dist[ax]) <= th / 2.0) & ~c.shell
         if f.get("frame", True):
             c.fl[lay & (np.maximum(np.abs(dist[o2[0]]), np.abs(dist[o2[1]])) <= size / 2.0) & (rad > bore / 2.0)] = 1
-        c.fl[lay & (rad <= hub / 2.0)] = 1
-        # Clear flow path immediately in front/back of fan bore through shell/bracket if needed
+        if hub > 0.0:
+            c.fl[lay & (rad <= hub / 2.0)] = 1
         clear_pad = float(f.get("clear_through", 0.0))
         if clear_pad > 0:
-            lay_c = np.abs(dist[ax]) <= th / 2.0 + clear_pad
-            c.fl[lay_c & (rad <= bore / 2.0) & (rad > hub / 2.0) & ~c.shell] = 0
-        m = lay & (rad <= bore / 2.0) & (rad > hub / 2.0)
+            lay_c = (np.abs(dist[ax]) <= th / 2.0 + clear_pad) & ~c.shell
+            c.fl[lay_c & (rad <= bore / 2.0) & (rad > hub / 2.0)] = 0
+        m = lay & (rad <= bore / 2.0) & ((rad > hub / 2.0) if hub > 0.0 else True)
+        if not m.any():
+            I["warnings"].append(f"fan '{fid}' has zero fluid cells inside case shell (check center/thick)")
+            continue
         c.fl[m] = 0
         I[f"fan_{fid}"] = m
         if r_val <= 1.0:
@@ -412,51 +445,47 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         s = r_val / float(f["rpm0"])
         nvec = [0.0, 0.0, 0.0]; nvec[ax] = float(d_val)
         kex_kind = "side" if size >= 135 else ("gpu" if size <= 110 else "top")
-        kex_v = kex_for(KEX, kex_kind, dx)
+        kex_v = kex_for(KEX, kex_kind, dx, thick_mm=th)
         cc = [float(np.interp(ctr[i], A, np.arange(len(A)))) for i, A in enumerate((X, Y, Z))]
-        # sgn is the blade handedness relative to the flow axis. Turning a fan over is a rigid rotation,
-        # so the axis and the spin flip together and the handedness stays the same.
         sgn = int(f.get("sgn", -1))
         c.fan(m, cc, nvec, float(f["qmax"]) * s, float(f["pmax"]) * s * s, kex=kex_v, rpm=r_val, sgn=sgn)
         F.append(fid)
 
-    # 7. Fill air pockets that no opening can reach: nothing can carry their heat away.
+    # 7. Fill air pockets that no opening can reach
     lab, _ = label(c.fl == 0)
     outer = set(np.unique(np.concatenate([lab[-1].ravel(), lab[:, 0].ravel(), lab[:, -1].ravel(), lab[:, :, 0].ravel(), lab[:, :, -1].ravel()]))) - {0}
     pocket = (lab > 0) & ~np.isin(lab, list(outer))
     c.fl[pocket] = 1; c.zn[pocket] = 0; c.hx[pocket] = 0
     I["pocket_cells"] = int(pocket.sum())
-    for i, (hid, hm) in enumerate(hx_meta.items()):     # keep total UA exact after late geometry changes
+    for i, (hid, hm) in enumerate(hx_meta.items()):
         hm["mask"] = hm["mask"] & (c.fl == 0) & (c.hx == i + 1)
         c.hV[i] = hm["ua"] / (max(1, hm["mask"].sum()) * d ** 3)
 
     # 8. Declared vents must actually connect to the inside
     for name, ax, sg, m in I["openings"]:
-        reach = np.zeros_like(m)
         n_in = max(1, int(round(8.0 / dx)))
         path = m.copy()
-        for k in range(1, n_in + 1):
+        for _ in range(1, n_in + 1):
             path = np.roll(path, sg, axis=2 - ax) & (c.fl == 0)
         reach = path.sum() / max(1, m.sum())
         if reach < 0.05:
-            I["warnings"].append(f"opening '{name}' is blocked from inside by a solid part")
+            I["warnings"].append(f"opening '{name}' is blocked from inside by a solid part (add a void or fan clear_through)")
 
-    # 9. Heat sources. A part is close to isothermal, so its loss leaves where air moves past it: it is
-    # coupled like a small heat exchanger (laminar plate film, h ~ |u|^0.5) instead of a fixed W/m3,
-    # which would overheat stagnant crevices without limit. The rest of the board loss is spread out.
+    # 9. Heat sources & board components (up to HX_MAX=24 total exchangers!)
     cpu_w0 = next((float(p["hx"]["watts"]) for p in profile.get("porous_zones", []) if p.get("hx", {}).get("id") == "cpu"), 0.0)
-    comp_W = 0.0
-    roomy = binary_opening(c.fl == 0, np.ones((2, 2, 2), bool))     # a one-cell slit has no usable through-flow
+    comp_W_base_placed = 0.0
+    roomy = binary_opening(c.fl == 0, np.ones((2, 2, 2), bool))
     for cp in profile.get("components", []):
         bx = cp["box"]
         m = B([bx[0] - 6, bx[1] + 6, bx[2] - 6, bx[3] + 6, bx[4] - 6, bx[5] + 6]) & roomy & inner & (c.hx == 0)
-        W_val = float(cp["watts"])
-        comp_W += W_val
-        if cp.get("scale_with") == "cpu" and cpu_w0 > 0:
+        w_base = float(cp["watts"])
+        W_val = float(w_ov.get(cp["id"], w_base))
+        if cp["id"] not in w_ov and cp.get("scale_with") == "cpu" and cpu_w0 > 0:
             W_val *= float(w_ov.get("cpu", cpu_w0)) / cpu_w0
         if not m.any():
             I["warnings"].append(f"component '{cp['id']}' touches no air")
             continue
+        comp_W_base_placed += w_base
         c.exch(m, W_val, plate_h(1.0, float(cp["length_mm"]) * 1e-3) * float(cp["area_cm2"]) * 1e-4 / (m.sum() * d ** 3), 1.0)
         total_W += W_val
     for hs in profile.get("heat_sources", []):
@@ -464,7 +493,7 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         if m.any():
             W_val = float(w_ov.get(hs["id"], hs["watts"]))
             if hs["id"] == "board":
-                W_val = max(0.0, W_val - comp_W)        # the components are part of the board's loss
+                W_val = max(0.0, W_val - comp_W_base_placed)
             c.q[m] += W_val / (m.sum() * d ** 3) / (rho * CP_AIR)
             total_W += W_val
 
@@ -496,6 +525,8 @@ def analyze_profile(profile, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, us
     o = {}
     for fid, q in zip(F, r["Q"]):
         o["Q_" + fid] = float(q)
+    for f in profile.get("fans", []):
+        o.setdefault("Q_" + f["id"], 0.0)
     for hid, hm in hx_meta.items():
         i = hm["index"]
         o["Thx_" + hid] = float(r["hxT"][i])
@@ -503,12 +534,10 @@ def analyze_profile(profile, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, us
         if hm.get("r_junction") is not None:
             o["Tj_" + hid] = o["Thx_" + hid] + hm["watts"] * float(hm["r_junction"])
 
-    # Evaluate all named temperature probe boxes from profile
     for pname, pbox in profile.get("probes", {}).items():
         m = (x > pbox[0]) & (x < pbox[1]) & (y > pbox[2]) & (y < pbox[3]) & (z > pbox[4]) & (z < pbox[5]) & fl
         o["T_" + pname] = float(r["T"][m].mean()) if m.any() else 0.0
 
-    # Standard summary keys compatible with Airflow Studio UI
     o["Thx_rad"] = o.get("Thx_cpu", o.get("T_rad_in", 0.0))
     o["Tin_rad"] = o.get("T_rad_in", o.get("T_cpu_in", 0.0))
     o["Tin_gpu"] = o.get("T_gpu_in", 0.0)
@@ -523,7 +552,6 @@ def analyze_profile(profile, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, us
     n_f = np.where(c.hx >= WALL_CODE0, c.hx - WALL_CODE0 + 1.0, 0.0)
     o["wall_loss"] = float((n_f * r["T"]).sum() * I.get("wall_U", 0.0) * c.dx ** 2)
     o["total_W"] = total_W
-    # Internal bookkeeping checks (energy and volume balance). They are NOT an error against measurements.
     o["heat_err"] = abs((o["heat_out"] + o["wall_loss"]) / max(total_W, 1.0) - 1.0)
     o["mass_err"] = abs(r["vout"] / r["vin"] - 1.0) if r.get("vin", 0.0) > 0 else None
     db, sr = calc_profile_noise(profile, used_rpm)
@@ -567,9 +595,7 @@ def _box_mesh(b, col):
         [0,1,5],[0,5,4],[2,3,7],[2,7,6],
         [0,4,7],[0,7,3],[1,2,6],[1,6,5],
     ], dtype=np.uint16)
-    edges = [
-        (0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)
-    ]
+    edges = [(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)]
     E = np.array([[V[a], V[b]] for a, b in edges], dtype=np.float32).reshape(-1, 3)
     return V, F, col, E
 
@@ -586,7 +612,6 @@ def _cyl_mesh(center, axis, radius, length, col, segs=24):
             p[o2[0]] = center[o2[0]] + radius * ca[i]
             p[o2[1]] = center[o2[1]] + radius * sa[i]
             verts.append(p)
-    # Cap centers
     c0, c1 = list(center), list(center)
     c0[axis] -= 0.5 * length; c1[axis] += 0.5 * length
     verts.append(c0); verts.append(c1)
@@ -605,14 +630,11 @@ def _cyl_mesh(center, axis, radius, length, col, segs=24):
 
 
 def _fan_ring_mesh(f, col=(90, 102, 118)):
-    """Procedural 3D fan housing frame + circular bore + hub."""
     ax = int(f["axis"])
     c = f["center"]
-    sz, r_in, r_hub, th = float(f["size"])/2, float(f["bore"])/2, float(f["hub"])/2, float(f.get("thick", 25))/2
+    sz, r_in, r_hub, th = float(f["size"])/2, float(f["bore"])/2, max(1.0, float(f["hub"])/2), float(f.get("thick", 25))/2
     o2 = [k for k in range(3) if k != ax]
-    # Hub cylinder + outer ring edges
     V, F, _, E = _cyl_mesh(c, ax, r_hub, th * 1.8, col, segs=16)
-    # Add outer circular ring & square frame wireframe edges
     ang = np.linspace(0, 2 * math.pi, 24, endpoint=False)
     e_extra = []
     for s in (-th, th):
@@ -634,10 +656,15 @@ def _fan_ring_mesh(f, col=(90, 102, 118)):
 
 
 def generate_display_mesh(profile):
-    """
-    Generate base.json-compatible WebGL2 mesh+edge payload purely from JSON profile!
-    Vertices are quantized to Int16 * 50 (0.02mm resolution, matches studio.html shader).
-    """
+    """Generate base.json-compatible WebGL2 mesh+edge payload purely from JSON profile
+    (or load custom high-detail display mesh if `display_mesh` or OAF_MESH_<id> exists)."""
+    custom_rel = os.environ.get("OAF_MESH_" + profile["id"]) or profile.get("display_mesh")
+    if custom_rel:
+        p_raw = Path(custom_rel)
+        cp = (p_raw if p_raw.is_absolute() else (ROOT_DIR / p_raw)).resolve()
+        if cp.is_file():
+            return json.loads(cp.read_text(encoding="utf-8"))
+
     meshes = []
     edges_all = []
 
@@ -652,25 +679,21 @@ def generate_display_mesh(profile):
         if E is not None and len(E):
             edges_all.append(E)
 
-    # Outer case wireframe (with curved front corner if specified)
     I_box = profile["interior"]
     x0, x1 = I_box["x"]; y0, y1 = I_box["y"]; z0, z1 = I_box["z"]
     _, _, _, E_shell = _box_mesh([x0, x1, y0, y1, z0, z1], [120, 130, 140])
     edges_all.append(E_shell)
 
-    # Case floor & desk feet
     for s in profile.get("solids", []) + profile.get("late_solids", []):
         if s.get("hide_mesh"):
             continue
         col = s.get("color", [96, 108, 122])
         add_mesh(*_box_mesh(s["box"], col))
 
-    # Porous heat exchangers (GPU fins / AIO rad / air cooler) in subtle metallic tone
     for pz in profile.get("porous_zones", []):
         if pz.get("color"):
             add_mesh(*_box_mesh(pz["box"], pz["color"]))
 
-    # Hoses as sleek segmented tubes
     for hose in profile.get("hoses", []):
         w = np.asarray(hose["pts"], float)
         ts = np.r_[0, np.cumsum(np.linalg.norm(np.diff(w, axis=0), axis=1))]
@@ -678,7 +701,6 @@ def generate_display_mesh(profile):
         for i in range(len(qs) - 1):
             edges_all.append(np.array([qs[i], qs[i + 1]], dtype=np.float32))
 
-    # All Fans (hub + frame + bore circle)
     for f in profile.get("fans", []):
         add_mesh(*_fan_ring_mesh(f, f.get("color", [82, 94, 110])))
 
@@ -693,9 +715,11 @@ def generate_display_mesh(profile):
 def export_air_profile(out_path, name, profile, r, c, X, Y, Z, o, used_rpm, used_dir,
                        watts_map, room=None, studio_meta=None):
     I_box = profile["interior"]
-    k_sl = lambda A, a, b: slice(int(np.argmax(A > a)), int(np.argmax(A > b)))
+    desk_gap = max(0.0, float(profile.get("desk_gap", 23.0)))
+    z_lo = float(I_box["z"][0]) - desk_gap
+    k_sl = lambda A, a, b: slice(int(np.argmax(A > a)), max(int(np.argmax(A > a)) + 1, int(np.argmax(A > b)) or len(A)))
     s = (
-        k_sl(Z, 0.0, I_box["z"][1] + 40.0),
+        k_sl(Z, z_lo, I_box["z"][1] + 40.0),
         k_sl(Y, I_box["y"][0] - 18.0, I_box["y"][1] + 22.0),
         k_sl(X, I_box["x"][0] - 16.0, I_box["x"][1] + 18.0),
     )
@@ -716,6 +740,7 @@ def export_air_profile(out_path, name, profile, r, c, X, Y, Z, o, used_rpm, used
     head = {
         "name": name,
         "profile_id": profile["id"],
+        "cooling": detect_cooling_mode(profile),
         "date": time.strftime("%Y/%m/%d %H:%M"),
         "grid": f"{h:g}mm GPU",
         "h": h,

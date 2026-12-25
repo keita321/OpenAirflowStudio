@@ -1,0 +1,128 @@
+{
+  "profile_id": "frame4500x_rtx5090_aio360",
+  "generated_at": "2026-12-25 17:47:32",
+  "max_bed_mm": 210.0,
+  "recommended_filament": "PETG / ABS / ASA (heat deflection >= 70 C; avoid plain PLA near GPU exhaust)",
+  "printable_parts": [
+    {
+      "tris": 20,
+      "non_manifold": 0,
+      "bad_winding": 0,
+      "volume_cm3": 24.669,
+      "span_mm": [
+        167.5,
+        43.0,
+        12.4
+      ],
+      "min_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "file": "01_glass_skirt_partA.stl"
+    },
+    {
+      "tris": 20,
+      "non_manifold": 0,
+      "bad_winding": 0,
+      "volume_cm3": 24.669,
+      "span_mm": [
+        167.5,
+        43.0,
+        12.4
+      ],
+      "min_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "file": "01_glass_skirt_partB.stl"
+    },
+    {
+      "tris": 20,
+      "non_manifold": 0,
+      "bad_winding": 0,
+      "volume_cm3": 14.694,
+      "span_mm": [
+        205.0,
+        16.0,
+        12.4
+      ],
+      "min_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "file": "02_mb_lip_full.stl"
+    },
+    {
+      "tris": 220,
+      "non_manifold": 0,
+      "bad_winding": 0,
+      "volume_cm3": 33.312,
+      "span_mm": [
+        174.59,
+        54.64,
+        67.0
+      ],
+      "min_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "file": "03_duct_roof_partA.stl"
+    },
+    {
+      "tris": 224,
+      "non_manifold": 0,
+      "bad_winding": 0,
+      "volume_cm3": 33.153,
+      "span_mm": [
+        150.7,
+        106.23,
+        67.0
+      ],
+      "min_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "file": "03_duct_roof_partB.stl"
+    },
+    {
+      "tris": 100,
+      "non_manifold": 0,
+      "bad_winding": 0,
+      "volume_cm3": 35.83,
+      "span_mm": [
+        126.41,
+        78.4,
+        87.0
+      ],
+      "min_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "file": "04_duct_canopy.stl"
+    },
+    {
+      "tris": 156,
+      "non_manifold": 0,
+      "bad_winding": 0,
+      "volume_cm3": 6.192,
+      "span_mm": [
+        120.0,
+        15.0,
+        3.5
+      ],
+      "min_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "file": "05_rear_fan_m4_mount.stl"
+    }
+  ],
+  "assembly_preview": "assembly_in_pc_coordinates.stl"
+}

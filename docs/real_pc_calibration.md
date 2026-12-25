@@ -35,7 +35,7 @@
       "minutes": 20,
       "drift_c_per_min": 0.08,
       "watts": {"gpu": 480, "cpu": 130},
-      "rpm": {"top": 1550, "side_hi": 1200, "side_lo": 1200, "rear": 1600, "cover": 800, "gpu": 1700},
+      "rpm": {"top": 1550, "side_hi": 1200, "side_lo": 1200, "rear": 1600, "cover_f": 800, "cover_r": 800, "gpu": 1700},
       "flip": [],
       "measured": {"gpu": 73.5, "cpu": 78.2}
     },
@@ -45,7 +45,7 @@
       "minutes": 20,
       "drift_c_per_min": 0.05,
       "watts": {"gpu": 480, "cpu": 130},
-      "rpm": {"top": 1550, "side_hi": 1200, "side_lo": 1200, "rear": 1600, "cover": 800, "gpu": 1700},
+      "rpm": {"top": 1550, "side_hi": 1200, "side_lo": 1200, "rear": 1600, "cover_f": 800, "cover_r": 800, "gpu": 1700},
       "flip": ["rear"],
       "measured": {"gpu": 61.0, "cpu": 74.5}
     }
