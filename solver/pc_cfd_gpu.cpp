@@ -42,6 +42,88 @@ static void rd(void* p, size_t s, FILE* h) {
 }
 static size_t rnd_up(size_t n, size_t m) { return ((n + m - 1) / m) * m; }
 
+// Exact O(N) 3D Squared Euclidean Distance Transform (Felzenszwalb-Huttenlocher 2012)
+// Computes exact wall distance (cells to nearest fl==1 solid) quantized to 0.125-cell steps (0..255).
+static void edt1d(const float* f, float* d, int n, int* v, float* z) {
+    int k = 0;
+    v[0] = 0;
+    z[0] = -1e20f;
+    z[1] = 1e20f;
+    for (int q = 1; q < n; q++) {
+        float s;
+        while (true) {
+            int r = v[k];
+            s = ((f[q] + (float)(q * q)) - (f[r] + (float)(r * r))) / (2.0f * (float)(q - r));
+            if (s <= z[k]) {
+                if (k == 0) break;
+                k--;
+            } else {
+                break;
+            }
+        }
+        k++;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = 1e20f;
+    }
+    k = 0;
+    for (int q = 0; q < n; q++) {
+        while (z[k + 1] < (float)q) k++;
+        int r = v[k];
+        float dq = (float)(q - r);
+        d[q] = dq * dq + f[r];
+    }
+}
+
+static std::vector<uint8_t> compute_wall_dist_q(const std::vector<uint8_t>& fl, int nx, int ny, int nz) {
+    const cl_long N = (cl_long)nx * ny * nz;
+    const float INF = 1e9f;
+    std::vector<float> dist(N, INF);
+    bool any_solid = false;
+    for (cl_long c = 0; c < N; c++) {
+        if (fl[c] == 1) { dist[c] = 0.0f; any_solid = true; }
+    }
+    std::vector<uint8_t> out(N, 255);
+    if (!any_solid) return out;
+
+    int maxn = std::max({nx, ny, nz});
+    std::vector<float> fbuf(maxn), dbuf(maxn), zbuf(maxn + 1);
+    std::vector<int> vbuf(maxn);
+    const cl_long sy = (cl_long)nx, sz = sy * (cl_long)ny;
+
+    // Pass 1: X
+    for (int z = 0; z < nz; z++) {
+        for (int y = 0; y < ny; y++) {
+            cl_long base = y * sy + z * sz;
+            edt1d(&dist[base], dbuf.data(), nx, vbuf.data(), zbuf.data());
+            memcpy(&dist[base], dbuf.data(), sizeof(float) * nx);
+        }
+    }
+    // Pass 2: Y
+    for (int z = 0; z < nz; z++) {
+        for (int x = 0; x < nx; x++) {
+            cl_long base = x + z * sz;
+            for (int y = 0; y < ny; y++) fbuf[y] = dist[base + y * sy];
+            edt1d(fbuf.data(), dbuf.data(), ny, vbuf.data(), zbuf.data());
+            for (int y = 0; y < ny; y++) dist[base + y * sy] = dbuf[y];
+        }
+    }
+    // Pass 3: Z
+    for (int y = 0; y < ny; y++) {
+        for (int x = 0; x < nx; x++) {
+            cl_long base = x + y * sy;
+            for (int z = 0; z < nz; z++) fbuf[z] = dist[base + z * sz];
+            edt1d(fbuf.data(), dbuf.data(), nz, vbuf.data(), zbuf.data());
+            for (int z = 0; z < nz; z++) {
+                float d_cells = sqrtf(dbuf[z]);
+                int qv = (int)lroundf(d_cells * 8.0f);
+                out[base + z * sz] = (uint8_t)std::clamp(qv, 0, 255);
+            }
+        }
+    }
+    return out;
+}
+
 int main(int ac, char** av) {
     cl_load();
     if (ac < 5) {
@@ -244,7 +326,11 @@ int main(int ac, char** av) {
     if (ksrc.empty()) { fprintf(stderr, "cannot read lbm_kernel.cl (checked ../ and %s)\n", base_dir.c_str()); return 1; }
     const char* kptr = ksrc.c_str(); size_t klen = ksrc.size();
     cl_program prog = clCreateProgramWithSource(ctx, 1, &kptr, &klen, &err); cl_chk(err, "prog");
-    err = clBuildProgram(prog, 1, &dev, "-cl-fast-relaxed-math -cl-mad-enable", nullptr, nullptr);
+    const char* fp16_env = getenv("OAF_FP16");
+    bool use_fp16 = (fp16_env && (fp16_env[0] == '1' || fp16_env[0] == 'y' || fp16_env[0] == 'Y'));
+    std::string build_opts = "-cl-fast-relaxed-math -cl-mad-enable";
+    if (use_fp16) build_opts += " -DOAF_FP16";
+    err = clBuildProgram(prog, 1, &dev, build_opts.c_str(), nullptr, nullptr);
     if (err != CL_SUCCESS) {
         size_t lsz = 0; clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &lsz);
         std::string log(lsz, '\0'); clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, lsz, &log[0], nullptr);
@@ -264,8 +350,11 @@ int main(int ac, char** av) {
         cl_mem m = clCreateBuffer(ctx, flags, sz, ptr, &err); cl_chk(err, "mkbuf"); return m;
     };
     size_t th_N = heat_on ? (size_t)N : 1;
-    cl_mem d_f[2] = { mkbuf(sizeof(float) * 19 * P, CL_MEM_READ_WRITE), mkbuf(sizeof(float) * 19 * P, CL_MEM_READ_WRITE) };
+    size_t pop_bytes = use_fp16 ? sizeof(uint16_t) : sizeof(float);
+    std::vector<uint8_t> h_dw = compute_wall_dist_q(fl, nx, ny, nz);
+    cl_mem d_f[2] = { mkbuf(pop_bytes * 19 * P, CL_MEM_READ_WRITE), mkbuf(pop_bytes * 19 * P, CL_MEM_READ_WRITE) };
     cl_mem d_fl = mkbuf(N, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, fl.data());
+    cl_mem d_dw = mkbuf(N, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, h_dw.data());
     cl_mem d_zn = mkbuf(N, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, zn.data());
     cl_mem d_hx = mkbuf(th_N, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, hx.data());
     cl_mem d_qs = mkbuf(th_N * 4, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, qs.data());
@@ -307,17 +396,31 @@ int main(int ac, char** av) {
     float z4[4] = {0};
     cl_mem d_diag  = mkbuf(sizeof(float) * 4, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, z4);
 
-    // Init fields
+    // Warp-coalesced 3D workgroup (unit-stride along X for 128-byte coalesced L2/DRAM transactions;
+    // 64x2x1 maximizes memory throughput on real PC grids, 32x4x1 avoids waste on tiny unit-test ducts).
+    size_t wg_x = (nx - 2 >= 48) ? 64 : 32;
+    size_t wg_y = (wg_x == 64) ? 2 : 4;
+    size_t wg_z = 1;
+    if (const char* wg_env = getenv("OAF_WG")) {
+        unsigned wx = 32, wy = 4, wz = 1;
+        if (sscanf(wg_env, "%u,%u,%u", &wx, &wy, &wz) == 3 && wx > 0 && wy > 0 && wz > 0 && wx * wy * wz <= 1024) {
+            wg_x = wx; wg_y = wy; wg_z = wz;
+        }
+    }
+
+    // Init fields (pack exact 3D EDT wall distance into lm[c] bits 20..27, then free temporary d_dw)
     clSetKernelArg(k_init, 0, 4, &nx); clSetKernelArg(k_init, 1, 4, &ny); clSetKernelArg(k_init, 2, 4, &nz);
     clSetKernelArg(k_init, 3, 8, &P);  clSetKernelArg(k_init, 4, sizeof(cl_mem), &d_fl);
-    clSetKernelArg(k_init, 5, sizeof(cl_mem), &d_lm); clSetKernelArg(k_init, 6, sizeof(cl_mem), &d_f[0]);
-    clSetKernelArg(k_init, 7, sizeof(cl_mem), &d_f[1]); clSetKernelArg(k_init, 8, sizeof(cl_mem), &d_ux);
-    clSetKernelArg(k_init, 9, sizeof(cl_mem), &d_uy); clSetKernelArg(k_init, 10, sizeof(cl_mem), &d_uz);
-    clSetKernelArg(k_init, 11, sizeof(cl_mem), &d_rh); clSetKernelArg(k_init, 12, sizeof(cl_mem), &d_nt);
-    clSetKernelArg(k_init, 13, 4, &has_ini);
-    size_t g_all[3] = {rnd_up(nx, 8), rnd_up(ny, 8), rnd_up(nz, 4)}, l_all[3] = {8, 8, 4};
+    clSetKernelArg(k_init, 5, sizeof(cl_mem), &d_dw); clSetKernelArg(k_init, 6, sizeof(cl_mem), &d_lm);
+    clSetKernelArg(k_init, 7, sizeof(cl_mem), &d_f[0]); clSetKernelArg(k_init, 8, sizeof(cl_mem), &d_f[1]);
+    clSetKernelArg(k_init, 9, sizeof(cl_mem), &d_ux); clSetKernelArg(k_init, 10, sizeof(cl_mem), &d_uy);
+    clSetKernelArg(k_init, 11, sizeof(cl_mem), &d_uz); clSetKernelArg(k_init, 12, sizeof(cl_mem), &d_rh);
+    clSetKernelArg(k_init, 13, sizeof(cl_mem), &d_nt); clSetKernelArg(k_init, 14, 4, &has_ini);
+    size_t g_all[3] = {rnd_up(nx, wg_x), rnd_up(ny, wg_y), rnd_up(nz, wg_z)}, l_all[3] = {wg_x, wg_y, wg_z};
     cl_chk(clEnqueueNDRangeKernel(q, k_init, 3, nullptr, g_all, l_all, 0, nullptr, nullptr), "init");
     clFinish(q);
+    clReleaseMemObject(d_dw);
+    h_dw.clear(); h_dw.shrink_to_fit();
 
     // Static args
     float t0f = (float)tau0, cs18 = (float)(18.0 * sqrt(2.0) * Cs * Cs), gbl = heat_on ? (float)(gb * dt / us) : 0.0f;
@@ -389,7 +492,7 @@ int main(int ac, char** av) {
     clSetKernelArg(k_tbc, 18, sizeof(cl_mem), &d_diag);
     clSetKernelArg(k_tbc, 19, sizeof(cl_mem), &d_rh);
 
-    size_t g_in[3] = {rnd_up(nx - 2, 8), rnd_up(ny - 2, 8), rnd_up(nz - 2, 4)}, l_in[3] = {8, 8, 4};
+    size_t g_in[3] = {rnd_up(nx - 2, wg_x), rnd_up(ny - 2, wg_y), rnd_up(nz - 2, wg_z)}, l_in[3] = {wg_x, wg_y, wg_z};
     size_t g_bc = rnd_up(n_bc, 256), l_bc = 256;
     size_t g_fan = (size_t)std::max(1, (int)nf) * 256, l_fan = 256;
     size_t g_hx  = (size_t)std::max(1, (int)nh) * 256, l_hx  = 256;
@@ -475,8 +578,8 @@ int main(int ac, char** av) {
 
     double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     double S3 = us * dx * dx * rho0 * 1006.0;
-    printf("[GPU: %s] %ld steps %.2fs %.1f MLUPS t=%.3fs nav=%ld\n",
-           dname, steps, el, (double)steps * (double)N / el / 1e6, (double)steps * dt, nav);
+    printf("[GPU: %s%s] %ld steps %.2fs %.1f MLUPS t=%.3fs nav=%ld\n",
+           dname, use_fp16 ? " FP16" : "", steps, el, (double)steps * (double)N / el / 1e6, (double)steps * dt, nav);
     if (hn > 0) {
         printf("heat out %.1f W  volume in %.5f out %.5f m3/s\n",
                diag_h[0] / hn * S3, diag_h[2] / hn * us * dx * dx, diag_h[1] / hn * us * dx * dx);

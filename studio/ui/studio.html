@@ -199,7 +199,7 @@ const cam = {az: 3.62, el: 0.28, d: 1050, c: [0, 0, 230]};
 const VIEWS = [['立体', 3.62, 0.28], ['ガラス側', Math.PI, 0.04], ['前', Math.PI*1.5, 0.04], ['後ろ', Math.PI*0.5, 0.1], ['上', 3.62, 1.48]];
 
 let PROFILES = {}, CUR_PID = '', ITEMS = [], CUR = null, PIN_ID = null, PREV_ID = null;
-let curTab = 'view', JOB = {state:'idle'}, SIM = {name:'', grid:'fast', watts:{}, room:22.0, rpm:{}, dirs:{}, c1:[], custom:[]};
+let curTab = 'view', JOB = {state:'idle'}, SIM = {name:'', grid:'fast', fp16:false, watts:{}, room:22.0, rpm:{}, dirs:{}, c1:[], custom:[]};
 let GL = null;
 
 function coolingLabels(pid) {
@@ -655,7 +655,8 @@ function renderInspector() {
     });
 
     const nmInp = el('input', {class:'txt', placeholder:'計算タイトル (任意)', value:SIM.name, oninput:e=>SIM.name=e.target.value});
-    const gSeg = mkSeg([['fast','標準 4mm (約50秒)'],['fine','精密 3mm (約2分半)'],['ultra','2.5mm (約6分半)']], SIM.grid, g=>SIM.grid=g);
+    const gSeg = mkSeg([['fast','標準 4mm'],['fine','精密 3mm'],['ultra','超高精細 2.5mm']], SIM.grid, g=>SIM.grid=g);
+    const pSeg = mkSeg([[false,'FP32 厳密（既定）'],[true,'FP16 2×高速・VRAM半減']], !!SIM.fp16, v=>SIM.fp16=v);
     const heat = el('div', {class:'sec-card'}, el('h3', {textContent:'発熱量・室温'}));
     for (const [hid, wDef] of Object.entries(prof.watts || {})) {
       const mx = hid === 'gpu' ? 750 : Math.max(350, Math.round(wDef * 2.5));
@@ -668,9 +669,9 @@ function renderInspector() {
       runCard.append(el('b', {textContent:JOB.step_text}), el('div', {class:'pg-track'}, el('div', {class:'pg-fill', style:`width:${JOB.progress}%`})),
         el('button', {class:'btn-sec', textContent:'中止', onclick:()=>api('/api/stop',{})}));
     } else {
-      runCard.append(nmInp, gSeg, el('button', {class:'btn-pri', textContent:'▶ GPU で熱流体計算を実行', onclick:async ()=>{
+      runCard.append(nmInp, gSeg, pSeg, el('button', {class:'btn-pri', textContent:'▶ GPU で熱流体計算を実行', onclick:async ()=>{
         try {
-          await api('/api/run', {profile_id:CUR_PID, name:SIM.name||prof.name, grid:SIM.grid, rpm:SIM.rpm, dirs:SIM.dirs, watts:SIM.watts, room:SIM.room, c1_modules:SIM.c1, custom_plates:SIM.custom});
+          await api('/api/run', {profile_id:CUR_PID, name:SIM.name||prof.name, grid:SIM.grid, fp16:!!SIM.fp16, rpm:SIM.rpm, dirs:SIM.dirs, watts:SIM.watts, room:SIM.room, c1_modules:SIM.c1, custom_plates:SIM.custom});
           toast('GPU計算を開始しました'); pollJob();
         } catch (e) { toast(e.message, 5000); }
       }}));

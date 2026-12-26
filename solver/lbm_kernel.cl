@@ -1,9 +1,23 @@
-// Ultra-fast Zero-Sync GPU Thermal-Fluid LBM Solver v1.3 (OpenCL C)
-// D3Q19 Regularized-TRT (Lambda=3/16) LBM + Wall-Damped Van Driest Smagorinsky LES
+// Ultra-fast Zero-Sync GPU Thermal-Fluid LBM Solver v1.4 (OpenCL C)
+// D3Q19 Regularized-TRT (Lambda=3/16) LBM + Exact 3D-EDT Van Driest y+ Smagorinsky LES
 // + Actuator-Disk Fans (P-Q + Rankine-Core Swirl) + Anisotropic Porous Media + Boussinesq Buoyancy
-// + Mass-Consistent 3rd-Order Koren TVD Energy + Semi-Implicit Velocity-Dependent HX & Wall Loss
+// + Mass-Consistent 3rd-Order Koren TVD Energy + Exact Backward-Euler Calorimetric HX & Wall Loss
+// + Optional Shifted-FP16 (df = f - wt) population storage (-DOAF_FP16) for ~2x bandwidth & 50% VRAM
 
 #define Q 19
+#define W0 (1.0f / 3.0f)
+#define W1 (1.0f / 18.0f)
+#define W2 (1.0f / 36.0f)
+
+#ifdef OAF_FP16
+typedef half pop_t;
+#define LD_F(buf, idx, w) (vload_half((size_t)(idx), (buf)) + (w))
+#define ST_F(buf, idx, val, w) vstore_half((val) - (w), (size_t)(idx), (buf))
+#else
+typedef float pop_t;
+#define LD_F(buf, idx, w) ((buf)[(idx)])
+#define ST_F(buf, idx, val, w) ((buf)[(idx)] = (val))
+#endif
 
 __constant int cx[Q] = {0, 1,-1, 0, 0, 0, 0, 1,-1, 1,-1, 1,-1, 1,-1, 0, 0, 0, 0};
 __constant int cy[Q] = {0, 0, 0, 1,-1, 0, 0, 1,-1,-1, 1, 0, 0, 0, 0, 1,-1, 1,-1};
@@ -54,15 +68,16 @@ inline void atomic_add_f(__global float* addr, float val) {
 
 __kernel void init_fields(
     const int nx, const int ny, const int nz, const long P,
-    __global const uchar* fl,
-    __global uint* lm,
-    __global float* f0,
-    __global float* f1,
-    __global float* ux,
-    __global float* uy,
-    __global float* uz,
-    __global float* rh,
-    __global float* nt,
+    __global const uchar* restrict fl,
+    __global const uchar* restrict dw_in,
+    __global uint* restrict lm,
+    __global pop_t* restrict f0,
+    __global pop_t* restrict f1,
+    __global float* restrict ux,
+    __global float* restrict uy,
+    __global float* restrict uz,
+    __global float* restrict rh,
+    __global float* restrict nt,
     const int has_ini
 ) {
     int x = get_global_id(0);
@@ -87,39 +102,10 @@ __kernel void init_fields(
             }
             if (blocked) mask |= (1u << i);
         }
-        // Wall-distance (cells to nearest solid) packed into the unused upper bits 20..22 of
-        // lm[c]; consumed by lbm_step for Van Driest-style LES damping near walls.
-        uint dw = 4u;
-        if ((mask & 0x7Eu) != 0u) {
-            dw = 1u;
-        } else {
-            int x2m = max(0, x - 2), x2p = min(nx - 1, x + 2);
-            int y2m = max(0, y - 2), y2p = min(ny - 1, y + 2);
-            int z2m = max(0, z - 2), z2p = min(nz - 1, z + 2);
-            int hit2 = ((mask & 0x7FF80u) != 0u);
-            hit2 |= (fl[id3(x2m, y, z, nx, ny)] == 1);
-            hit2 |= (fl[id3(x2p, y, z, nx, ny)] == 1);
-            hit2 |= (fl[id3(x, y2m, z, nx, ny)] == 1);
-            hit2 |= (fl[id3(x, y2p, z, nx, ny)] == 1);
-            hit2 |= (fl[id3(x, y, z2m, nx, ny)] == 1);
-            hit2 |= (fl[id3(x, y, z2p, nx, ny)] == 1);
-            if (hit2) {
-                dw = 2u;
-            } else {
-                int x3m = max(0, x - 3), x3p = min(nx - 1, x + 3);
-                int y3m = max(0, y - 3), y3p = min(ny - 1, y + 3);
-                int z3m = max(0, z - 3), z3p = min(nz - 1, z + 3);
-                int hit3 = 0;
-                hit3 |= (fl[id3(x3m, y, z, nx, ny)] == 1);
-                hit3 |= (fl[id3(x3p, y, z, nx, ny)] == 1);
-                hit3 |= (fl[id3(x, y3m, z, nx, ny)] == 1);
-                hit3 |= (fl[id3(x, y3p, z, nx, ny)] == 1);
-                hit3 |= (fl[id3(x, y, z3m, nx, ny)] == 1);
-                hit3 |= (fl[id3(x, y, z3p, nx, ny)] == 1);
-                if (hit3) dw = 3u;
-            }
-        }
-        lm[c] = mask | (dw << 20);
+        // Exact 3D Euclidean wall distance (quantized 0.125-cell steps, 0..255 -> up to 31.875 cells)
+        // packed into unused upper bits 20..27 of lm[c] for continuous Van Driest y+ LES damping.
+        uint dw_q = (uint)dw_in[c];
+        lm[c] = mask | (dw_q << 20);
     } else {
         lm[c] = mask;
     }
@@ -136,35 +122,35 @@ __kernel void init_fields(
     for (int i = 0; i < Q; i++) {
         float e = 3.0f * (cx[i] * a + cy[i] * b + cz[i] * d);
         float feq = wt[i] * (1.0f + e + 0.5f * e * e - s);
-        f0[(long)i * P + c] = feq;
-        f1[(long)i * P + c] = feq;
+        ST_F(f0, (long)i * P + c, feq, wt[i]);
+        ST_F(f1, (long)i * P + c, feq, wt[i]);
     }
 }
 
-// Pure memory-bandwidth-bound LBM step (ZERO atomics!)
+// Pure memory-bandwidth-bound LBM step (ZERO atomics, register-lean pair moments, warp-coalesced!)
 __kernel void lbm_step(
     const int nx, const int ny, const int nz, const long P,
     const float t0f, const float cs18, const float gbl,
     const int sponge,
     const int bc0, const int bc1, const int bc2, const int bc3, const int bc4, const int bc5,
     const int mac, const int do_avg,
-    __global const float* src,
-    __global float* dst,
-    __global const uchar* fl,
-    __global const uchar* zn,
-    __global const uint* lm,
-    __global const float* T,
-    __constant const ZoneCL* Z,
-    __global const FanDynCL* FD,
-    __global float* ux,
-    __global float* uy,
-    __global float* uz,
-    __global float* rh,
-    __global float* nt,
-    __global float* A0,
-    __global float* A1,
-    __global float* A2,
-    __global float* A3
+    __global const pop_t* restrict src,
+    __global pop_t* restrict dst,
+    __global const uchar* restrict fl,
+    __global const uchar* restrict zn,
+    __global const uint* restrict lm,
+    __global const float* restrict T,
+    __constant const ZoneCL* restrict Z,
+    __global const FanDynCL* restrict FD,
+    __global float* restrict ux,
+    __global float* restrict uy,
+    __global float* restrict uz,
+    __global float* restrict rh,
+    __global float* restrict nt,
+    __global float* restrict A0,
+    __global float* restrict A1,
+    __global float* restrict A2,
+    __global float* restrict A3
 ) {
     int x = get_global_id(0) + 1;
     int y = get_global_id(1) + 1;
@@ -172,26 +158,81 @@ __kernel void lbm_step(
     if (x >= nx - 1 || y >= ny - 1 || z >= nz - 1) return;
 
     long c = id3(x, y, z, nx, ny);
-    if (fl[c]) {
-        if (mac) {
-            ux[c] = 0.0f; uy[c] = 0.0f; uz[c] = 0.0f;
-            rh[c] = 1.0f; nt[c] = 0.0f;
-        }
-        return;
+    if (fl[c]) return;
+
+    const long sy = (long)nx;
+    const long sz = sy * (long)ny;
+    const uint m = lm[c];
+
+    float g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15, g16, g17, g18;
+    if ((m & 0x7FFFFu) == 0u) {
+        // Fast interior path (90%+ of fluid cells): zero per-link branching, pure constant-stride coalesced loads
+        g0  = LD_F(src,  0L * P + c, W0);
+        g1  = LD_F(src,  1L * P + c - 1L, W1);
+        g2  = LD_F(src,  2L * P + c + 1L, W1);
+        g3  = LD_F(src,  3L * P + c - sy, W1);
+        g4  = LD_F(src,  4L * P + c + sy, W1);
+        g5  = LD_F(src,  5L * P + c - sz, W1);
+        g6  = LD_F(src,  6L * P + c + sz, W1);
+        g7  = LD_F(src,  7L * P + c - 1L - sy, W2);
+        g8  = LD_F(src,  8L * P + c + 1L + sy, W2);
+        g9  = LD_F(src,  9L * P + c - 1L + sy, W2);
+        g10 = LD_F(src, 10L * P + c + 1L - sy, W2);
+        g11 = LD_F(src, 11L * P + c - 1L - sz, W2);
+        g12 = LD_F(src, 12L * P + c + 1L + sz, W2);
+        g13 = LD_F(src, 13L * P + c - 1L + sz, W2);
+        g14 = LD_F(src, 14L * P + c + 1L - sz, W2);
+        g15 = LD_F(src, 15L * P + c - sy - sz, W2);
+        g16 = LD_F(src, 16L * P + c + sy + sz, W2);
+        g17 = LD_F(src, 17L * P + c - sy + sz, W2);
+        g18 = LD_F(src, 18L * P + c + sy - sz, W2);
+    } else {
+        #define LD_LNK(i, j, off, w) ((m & (1u << (i))) ? LD_F(src, (long)(j) * P + c, (w)) : LD_F(src, (long)(i) * P + c - (off), (w)))
+        g0  = LD_F(src, 0L * P + c, W0);
+        g1  = LD_LNK( 1,  2,  1L,       W1);
+        g2  = LD_LNK( 2,  1, -1L,       W1);
+        g3  = LD_LNK( 3,  4,  sy,       W1);
+        g4  = LD_LNK( 4,  3, -sy,       W1);
+        g5  = LD_LNK( 5,  6,  sz,       W1);
+        g6  = LD_LNK( 6,  5, -sz,       W1);
+        g7  = LD_LNK( 7,  8,  1L + sy,  W2);
+        g8  = LD_LNK( 8,  7, -1L - sy,  W2);
+        g9  = LD_LNK( 9, 10,  1L - sy,  W2);
+        g10 = LD_LNK(10,  9, -1L + sy,  W2);
+        g11 = LD_LNK(11, 12,  1L + sz,  W2);
+        g12 = LD_LNK(12, 11, -1L - sz,  W2);
+        g13 = LD_LNK(13, 14,  1L - sz,  W2);
+        g14 = LD_LNK(14, 13, -1L + sz,  W2);
+        g15 = LD_LNK(15, 16,  sy + sz,  W2);
+        g16 = LD_LNK(16, 15, -sy - sz,  W2);
+        g17 = LD_LNK(17, 18,  sy - sz,  W2);
+        g18 = LD_LNK(18, 17, -sy + sz,  W2);
+        #undef LD_LNK
     }
 
-    uint m = lm[c];
-    float g[Q];
-    #pragma unroll
-    for (int i = 0; i < Q; i++) {
-        long off = (long)cx[i] + (long)nx * ((long)cy[i] + (long)ny * (long)cz[i]);
-        g[i] = (m & (1u << i)) ? src[(long)op[i] * P + c] : src[(long)i * P + c - off];
-    }
+    // Immediate even/odd pair reduction: cuts 10 live registers (only 9 d_ij survive to writeback)
+    // and avoids re-summing all 19 populations across moments and stress tensor.
+    float s12 = g1 + g2, d12 = g1 - g2;
+    float s34 = g3 + g4, d34 = g3 - g4;
+    float s56 = g5 + g6, d56 = g5 - g6;
+    float s78 = g7 + g8, d78 = g7 - g8;
+    float s910 = g9 + g10, d910 = g9 - g10;
+    float s1112 = g11 + g12, d1112 = g11 - g12;
+    float s1314 = g13 + g14, d1314 = g13 - g14;
+    float s1516 = g15 + g16, d1516 = g15 - g16;
+    float s1718 = g17 + g18, d1718 = g17 - g18;
 
-    float r = g[0]+g[1]+g[2]+g[3]+g[4]+g[5]+g[6]+g[7]+g[8]+g[9]+g[10]+g[11]+g[12]+g[13]+g[14]+g[15]+g[16]+g[17]+g[18];
-    float ax_m = g[1]-g[2]+g[7]-g[8]+g[9]-g[10]+g[11]-g[12]+g[13]-g[14];
-    float ay_m = g[3]-g[4]+g[7]-g[8]-g[9]+g[10]+g[15]-g[16]+g[17]-g[18];
-    float az_m = g[5]-g[6]+g[11]-g[12]-g[13]+g[14]+g[15]-g[16]-g[17]+g[18];
+    float r = g0 + s12 + s34 + s56 + s78 + s910 + s1112 + s1314 + s1516 + s1718;
+    float ax_m = d12 + d78 + d910 + d1112 + d1314;
+    float ay_m = d34 + d78 - d910 + d1516 + d1718;
+    float az_m = d56 + d1112 - d1314 + d1516 - d1718;
+
+    float pxx = s12 + s78 + s910 + s1112 + s1314;
+    float pyy = s34 + s78 + s910 + s1516 + s1718;
+    float pzz = s56 + s1112 + s1314 + s1516 + s1718;
+    float pxy = s78 - s910;
+    float pxz = s1112 - s1314;
+    float pyz = s1516 - s1718;
 
     float ir = 1.0f / fmax(r, 1e-6f);
     float fx_l = 0.0f, fy_l = 0.0f, fz_l = (gbl != 0.0f) ? (gbl * T[c]) : 0.0f;
@@ -244,13 +285,6 @@ __kernel void lbm_step(
         if (e < sponge) sp = 0.15f * (1.0f - (float)e / (float)sponge);
     }
 
-    float pxx = g[1]+g[2]+g[7]+g[8]+g[9]+g[10]+g[11]+g[12]+g[13]+g[14];
-    float pyy = g[3]+g[4]+g[7]+g[8]+g[9]+g[10]+g[15]+g[16]+g[17]+g[18];
-    float pzz = g[5]+g[6]+g[11]+g[12]+g[13]+g[14]+g[15]+g[16]+g[17]+g[18];
-    float pxy = g[7]+g[8]-g[9]-g[10];
-    float pxz = g[11]+g[12]-g[13]-g[14];
-    float pyz = g[15]+g[16]-g[17]-g[18];
-
     float fx = fx_l * r, fy = fy_l * r, fz = fz_l * r;
     float r3 = r * (1.0f / 3.0f);
     pxx -= r * vx * vx + r3 - vx * fx;
@@ -261,15 +295,15 @@ __kernel void lbm_step(
     pyz -= r * vy * vz - 0.5f * (vy * fz + vz * fy);
 
     float qq = sqrt(pxx*pxx + pyy*pyy + pzz*pzz + 2.0f*(pxy*pxy + pxz*pxz + pyz*pyz));
-    // Exact dimensionless Van Driest wall damping (A+ = 26): computes local y+ = y_w * sqrt(|S| / nu0)
-    // so true viscous sublayers (y+ < 5) are completely undamped by Smagorinsky, while high-Re turbulent
-    // wall impingement zones (y+ > 30, e.g. fan shrouds and baffles) retain full LES stability.
-    uint dw = (m >> 20) & 7u;
+    // Exact 3D Euclidean-distance Van Driest wall damping (A+ = 26):
+    // dw_q = round(d_wall_cells * 8) packed in bits 20..27 -> continuous y+ up to 31.875 cells!
+    uint dw_q = (m >> 20) & 0xFFu;
     float fd = 1.0f;
-    if (dw >= 1u && dw < 4u) {
+    if (dw_q > 0u && dw_q < 255u) {
+        float yw = fmax((float)dw_q * 0.125f - 0.5f, 0.0f);
         float nu0 = fmax((t0f - 0.5f) * (1.0f / 3.0f), 1e-6f);
         float smag = 1.5f * qq * ir / fmax(t0f, 0.5f);
-        float yplus = ((float)dw - 0.5f) * sqrt(smag / nu0);
+        float yplus = yw * sqrt(smag / nu0);
         fd = 1.0f - exp(-yplus * (1.0f / 26.0f));
     }
     float cs18_w = cs18 * (fd * fd);
@@ -292,27 +326,27 @@ __kernel void lbm_step(
     float us2 = 1.5f * (vx * vx + vy * vy + vz * vz);
     float uf = 3.0f * (vx * fx + vy * fy + vz * fz);
 
-    dst[0L * P + c] = wt[0] * (r * (1.0f - us2) - k2 * uf);
+    ST_F(dst, 0L * P + c, W0 * (r * (1.0f - us2) - k2 * uf), W0);
     // Paired opposite-link write: even (hydrodynamic) part is exact, odd (ghost) mode gets
     // an independent TRT relaxation with Lambda = 3/16 -> wall-slip / bounce-back accuracy.
-    #define WR_PAIR(i, j, cu, cf, H) { \
+    #define WR_PAIR(i, j, dij, wi, cu, cf, H) { \
         float e_ = 3.0f * (cu); \
         float ev_ = r * (1.0f + 0.5f * e_ * e_ - us2) + k1 * (H) + k2 * (3.0f * (cf) * e_ - uf); \
         float od_ = r * e_ + k2 * (3.0f * (cf)); \
-        float f_odd_ = 0.5f * (g[i] - g[j]) - wt[i] * (3.0f * r * (cu) - 1.5f * (cf)); \
+        float f_odd_ = 0.5f * (dij) - (wi) * (3.0f * r * (cu) - 1.5f * (cf)); \
         float add_ = k_odd * f_odd_; \
-        dst[(long)(i) * P + c] = wt[i] * (ev_ + od_) + add_; \
-        dst[(long)(j) * P + c] = wt[i] * (ev_ - od_) - add_; \
+        ST_F(dst, (long)(i) * P + c, (wi) * (ev_ + od_) + add_, (wi)); \
+        ST_F(dst, (long)(j) * P + c, (wi) * (ev_ - od_) - add_, (wi)); \
     }
-    WR_PAIR(1,  2,  vx,    fx,    pxx)
-    WR_PAIR(3,  4,  vy,    fy,    pyy)
-    WR_PAIR(5,  6,  vz,    fz,    pzz)
-    WR_PAIR(7,  8,  vx+vy, fx+fy, pxx+pyy+2.0f*pxy)
-    WR_PAIR(9,  10, vx-vy, fx-fy, pxx+pyy-2.0f*pxy)
-    WR_PAIR(11, 12, vx+vz, fx+fz, pxx+pzz+2.0f*pxz)
-    WR_PAIR(13, 14, vx-vz, fx-fz, pxx+pzz-2.0f*pxz)
-    WR_PAIR(15, 16, vy+vz, fy+fz, pyy+pzz+2.0f*pyz)
-    WR_PAIR(17, 18, vy-vz, fy-fz, pyy+pzz-2.0f*pyz)
+    WR_PAIR( 1,  2, d12,   W1, vx,    fx,    pxx)
+    WR_PAIR( 3,  4, d34,   W1, vy,    fy,    pyy)
+    WR_PAIR( 5,  6, d56,   W1, vz,    fz,    pzz)
+    WR_PAIR( 7,  8, d78,   W2, vx+vy, fx+fy, pxx+pyy+2.0f*pxy)
+    WR_PAIR( 9, 10, d910,  W2, vx-vy, fx-fy, pxx+pyy-2.0f*pxy)
+    WR_PAIR(11, 12, d1112, W2, vx+vz, fx+fz, pxx+pzz+2.0f*pxz)
+    WR_PAIR(13, 14, d1314, W2, vx-vz, fx-fz, pxx+pzz-2.0f*pxz)
+    WR_PAIR(15, 16, d1516, W2, vy+vz, fy+fz, pyy+pzz+2.0f*pyz)
+    WR_PAIR(17, 18, d1718, W2, vy-vz, fy-fz, pyy+pzz-2.0f*pyz)
     #undef WR_PAIR
 
     if (mac) {
@@ -331,14 +365,14 @@ __kernel void lbm_bc_list(
     const int bc0, const int bc1, const int bc2, const int bc3, const int bc4, const int bc5,
     const float uin0, const float uin1, const float uin2,
     const int mac,
-    __global const int* bc_xyz,
-    __global float* dst,
-    __global const uchar* fl,
-    __global float* ux,
-    __global float* uy,
-    __global float* uz,
-    __global float* rh,
-    __global float* nt
+    __global const int* restrict bc_xyz,
+    __global pop_t* restrict dst,
+    __global const uchar* restrict fl,
+    __global float* restrict ux,
+    __global float* restrict uy,
+    __global float* restrict uz,
+    __global float* restrict rh,
+    __global float* restrict nt
 ) {
     int idx = get_global_id(0);
     if (idx >= n_bc) return;
@@ -365,12 +399,18 @@ __kernel void lbm_bc_list(
 
     long nb = id3(X1, Y1, Z1, nx, ny);
     if (face < 0) {
-        for (int i = 0; i < Q; i++) dst[(long)i * P + c] = dst[(long)i * P + nb];
+        for (int i = 0; i < Q; i++) {
+#ifdef OAF_FP16
+            ((__global ushort*)dst)[(long)i * P + c] = ((__global const ushort*)dst)[(long)i * P + nb];
+#else
+            dst[(long)i * P + c] = dst[(long)i * P + nb];
+#endif
+        }
         if (mac) { ux[c] = ux[nb]; uy[c] = uy[nb]; uz[c] = uz[nb]; nt[c] = nt[nb]; rh[c] = rh[nb]; }
         return;
     }
     if (fl[nb] == 1) {
-        for (int i = 0; i < Q; i++) dst[(long)i * P + c] = wt[i];
+        for (int i = 0; i < Q; i++) ST_F(dst, (long)i * P + c, wt[i], wt[i]);
         if (mac) { ux[c] = 0.0f; uy[c] = 0.0f; uz[c] = 0.0f; rh[c] = 1.0f; nt[c] = 0.0f; }
         return;
     }
@@ -379,7 +419,7 @@ __kernel void lbm_bc_list(
     float r = 0.0f, a = 0.0f, q = 0.0f, e = 0.0f;
     float dnb[Q];
     for (int i = 0; i < Q; i++) {
-        float v = dst[(long)i * P + nb];
+        float v = LD_F(dst, (long)i * P + nb, wt[i]);
         dnb[i] = v;
         r += v;
         a += cx[i] * v;
@@ -407,8 +447,9 @@ __kernel void lbm_bc_list(
     for (int i = 0; i < Q; i++) {
         float k = 3.0f * (cx[i] * a + cy[i] * q + cz[i] * e);
         float l = 3.0f * (cx[i] * a1 + cy[i] * q1 + cz[i] * e1);
-        dst[(long)i * P + c] = wt[i] * (r1 * (1.0f + l + 0.5f * l * l - s1))
-                             + (dnb[i] - wt[i] * r * (1.0f + k + 0.5f * k * k - s0));
+        float val = wt[i] * (r1 * (1.0f + l + 0.5f * l * l - s1))
+                  + (dnb[i] - wt[i] * r * (1.0f + k + 0.5f * k * k - s0));
+        ST_F(dst, (long)i * P + c, val, wt[i]);
     }
     if (mac) { ux[c] = a1; uy[c] = q1; uz[c] = e1; nt[c] = nt[nb]; rh[c] = r1; }
 }
@@ -546,20 +587,20 @@ inline float koren_tvd(float a, float b, float c) {
 __kernel void temp_step(
     const int nx, const int ny, const int nz,
     const float ml, const float dt, const float al0, const int do_avg,
-    __global const uchar* fl,
-    __global const uchar* hx,
-    __global const float* qs,
-    __global const float* ux,
-    __global const float* uy,
-    __global const float* uz,
-    __global const float* nt,
-    __global const float* T,
-    __global float* T2,
-    __global const float* hq,
-    __global const float* hf,
-    __global float* A4,
-    __global const float* hw,
-    __global const float* rh
+    __global const uchar* restrict fl,
+    __global const uchar* restrict hx,
+    __global const float* restrict qs,
+    __global const float* restrict ux,
+    __global const float* restrict uy,
+    __global const float* restrict uz,
+    __global const float* restrict nt,
+    __global const float* restrict T,
+    __global float* restrict T2,
+    __global const float* restrict hq,
+    __global const float* restrict hf,
+    __global float* restrict A4,
+    __global const float* restrict hw,
+    __global const float* restrict rh
 ) {
     int x = get_global_id(0) + 1;
     int y = get_global_id(1) + 1;
@@ -567,22 +608,23 @@ __kernel void temp_step(
     if (x >= nx - 1 || y >= ny - 1 || z >= nz - 1) return;
 
     long c = id3(x, y, z, nx, ny);
-    if (fl[c]) { T2[c] = 0.0f; return; }
+    if (fl[c]) return;
 
     float tc = T[c];
     float ntc = nt[c];
     float rhc = fmax(rh[c], 0.5f);
     float inv_rhc = 1.0f / rhc;
+    float uxc = ux[c], uyc = uy[c], uzc = uz[c];
     float adv_sum = 0.0f, dif_sum = 0.0f, in_wt = 0.0f, dif_wt = 0.0f;
     long sy = (long)nx;
     long sz = (long)nx * (long)ny;
 
-    #define DO_FACE(V, o, sg, lim) { \
+    #define DO_FACE(V, vc, o, sg, lim) { \
         long n_ = c + (o); \
         if (!fl[n_]) { \
             float tn = T[n_]; \
             float rhn = fmax(rh[n_], 0.5f); \
-            float uf = 0.5f * (rhc * V[c] + rhn * V[n_]) * inv_rhc * (sg); \
+            float uf = 0.5f * (rhc * (vc) + rhn * V[n_]) * inv_rhc * (sg); \
             float tf; \
             if (lim) { \
                 tf = (uf > 0.0f) ? tc : tn; \
@@ -603,12 +645,12 @@ __kernel void temp_step(
         } \
     }
 
-    DO_FACE(ux,  1L,  1.0f, (x == nx - 2))
-    DO_FACE(ux, -1L, -1.0f, (x == 1))
-    DO_FACE(uy,  sy,  1.0f, (y == ny - 2))
-    DO_FACE(uy, -sy, -1.0f, (y == 1))
-    DO_FACE(uz,  sz,  1.0f, (z == nz - 2))
-    DO_FACE(uz, -sz, -1.0f, (z == 1))
+    DO_FACE(ux, uxc,  1L,  1.0f, (x == nx - 2))
+    DO_FACE(ux, uxc, -1L, -1.0f, (x == 1))
+    DO_FACE(uy, uyc,  sy,  1.0f, (y == ny - 2))
+    DO_FACE(uy, uyc, -sy, -1.0f, (y == 1))
+    DO_FACE(uz, uzc,  sz,  1.0f, (z == nz - 2))
+    DO_FACE(uz, uzc, -sz, -1.0f, (z == 1))
     #undef DO_FACE
 
     // Positivity / TVD monotonicity guard: prevent 3D explicit Fourier + CFL sum from exceeding 0.94
@@ -621,7 +663,7 @@ __kernel void temp_step(
     float tn_val = tc - ml * (adv_sum - dif_sum) + ml * dt * qs[c];
     if (hi) {
         // Unconditionally stable backward-Euler implicit source step (exact fixed-point energy balance!)
-        float b = hq[hi] * hx_weight(hw, hi, ux[c], uy[c], uz[c]);
+        float b = hq[hi] * hx_weight(hw, hi, uxc, uyc, uzc);
         tn_val = (tn_val + b * hf[hi]) / (1.0f + b);
     }
     T2[c] = tn_val;

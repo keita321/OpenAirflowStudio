@@ -11,6 +11,22 @@ SRC = SOLVER_DIR / "pc_cfd_gpu.cpp"
 OUT = BIN_DIR / ("pc_cfd_gpu.exe" if os.name == "nt" else "pc_cfd_gpu")
 
 
+def _msvc_vcvars():
+    if os.name != "nt":
+        return None
+    vsw = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    if vsw.is_file():
+        cp = subprocess.run(
+            [str(vsw), "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
+            capture_output=True, text=True,
+        )
+        if cp.returncode == 0 and cp.stdout.strip():
+            vc = Path(cp.stdout.strip()) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+            if vc.is_file():
+                return vc
+    return None
+
+
 def main():
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     flags = ["-framework", "OpenCL"] if sys.platform == "darwin" else ([] if os.name == "nt" else ["-ldl"])
@@ -22,6 +38,10 @@ def main():
         compilers.append([sys.executable, "-m", "ziglang", "c++", "-w", *tgt, *base])
     except ImportError:
         pass
+    vcvars = _msvc_vcvars()
+    if vcvars is not None:
+        cmd_str = f'call "{vcvars}" >nul && cl /nologo /std:c++17 /O2 /EHsc /DNDEBUG "{SRC}" /Fe:"{OUT}" /Fo:"{BIN_DIR}\\pc_cfd_gpu.obj"'
+        compilers.append(cmd_str)
     if not compilers:
         sys.exit(
             "No C++ compiler found.\n"
@@ -29,10 +49,12 @@ def main():
         )
 
     for cmd in compilers:
-        print("Building with:", " ".join(cmd), flush=True)
-        if subprocess.run(cmd).returncode == 0:
+        use_shell = isinstance(cmd, str)
+        print("Building with:", cmd if use_shell else " ".join(cmd), flush=True)
+        if subprocess.run(cmd, shell=use_shell).returncode == 0:
             # Remove any duplicate bin/lbm_kernel.cl so solver/lbm_kernel.cl is the single source of truth
             (BIN_DIR / "lbm_kernel.cl").unlink(missing_ok=True)
+            (BIN_DIR / "pc_cfd_gpu.obj").unlink(missing_ok=True)
             print(f"Build succeeded -> {OUT}")
             return 0
     sys.exit("Build failed. See the compiler output above.")

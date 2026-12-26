@@ -613,7 +613,7 @@ def analyze_profile(profile, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, us
     return o
 
 
-def simulate(profile, dx=4.0, seconds=10.0, tag="run", avg_from=0.65, us=None, keep=False, **build_kw):
+def simulate(profile, dx=4.0, seconds=10.0, tag="run", avg_from=0.65, us=None, keep=False, fp16=None, **build_kw):
     """Build, solve and analyse one case. Returns (metrics, context) - context holds fields and grid."""
     wd = ROOT_DIR / "runs"
     wd.mkdir(parents=True, exist_ok=True)
@@ -621,8 +621,12 @@ def simulate(profile, dx=4.0, seconds=10.0, tag="run", avg_from=0.65, us=None, k
     bin_fn, out_fn = wd / f"{tag}.bin", wd / f"{tag}.out"
     c.write(bin_fn)
     steps = int(round(seconds / (c.dx / c.us)))
+    env = None
+    if fp16 is not None:
+        env = dict(os.environ)
+        env["OAF_FP16"] = "1" if fp16 else "0"
     pr = subprocess.run([str(GPU_EXE), str(bin_fn), str(out_fn), str(steps), str(int(round(steps * avg_from))), "-"],
-                        capture_output=True, text=True)
+                        capture_output=True, text=True, env=env)
     if pr.returncode != 0:
         raise RuntimeError(f"GPU solver failed: {pr.stdout} {pr.stderr}")
     r = read_out(out_fn, rho=float(profile.get("rho", RHO_DEFAULT)))

@@ -33,6 +33,7 @@ def main():
     ap.add_argument("--flip", default="", help="Comma-separated fan groups/ids to flip direction: e.g. rear")
     ap.add_argument("--baffles", default="", help="Comma-separated baffle_module keys from profile JSON")
     ap.add_argument("--watts", default="", help="Override heat loads: e.g. gpu=400,cpu=150")
+    ap.add_argument("--fp16", action="store_true", help="Enable Shifted-FP16 population storage (~2x faster, 50% VRAM; recommended for turbulent sweeps/ultra-fine grids)")
     args = ap.parse_args()
 
     if not GPU_EXE.exists():
@@ -53,10 +54,11 @@ def main():
         if k in prof.get("baffle_modules", {}):
             baffles.extend(prof["baffle_modules"][k]["primitives"])
 
-    print(f"Running [{prof['name']}] dx={args.dx}mm, {args.seconds:g}s ...", flush=True)
+    mode_s = "FP16(2x)" if args.fp16 else "FP32"
+    print(f"Running [{prof['name']}] dx={args.dx}mm, {args.seconds:g}s, {mode_s} ...", flush=True)
     t0 = time.time()
     o, x = simulate(prof, dx=args.dx, seconds=args.seconds, tag=args.tag, rpm_overrides=rpm_ov,
-                    dir_overrides=dir_ov, watts_overrides=w_ov, baffles=baffles or None)
+                    dir_overrides=dir_ov, watts_overrides=w_ov, baffles=baffles or None, fp16=args.fp16)
     c, X, Y, Z, F, r, hx_meta, used_rpm, used_dir = (x[k] for k in ("c", "X", "Y", "Z", "F", "r", "hx_meta", "rpm", "dirs"))
     print(x["stdout"])
     print(f"Done in {time.time() - t0:.1f}s | noise={o['noise_db']:.1f}dB ({o['sum_rpm']} rpm)")
@@ -80,7 +82,7 @@ def main():
         "Tcase_avg": round(o["Tcase_avg"], 2),
         "noise_db": o["noise_db"], "sum_rpm": o["sum_rpm"],
         "fan_flows": {f: round(o["Q_" + f], 1) for f in F},
-        "c1_modules": baffle_keys, "custom_plates": [],
+        "c1_modules": baffle_keys, "custom_plates": [], "fp16": bool(args.fp16),
     }
     export_air_profile(air_fn, title, prof, r, c, X, Y, Z, o, used_rpm, used_dir, watts_map, studio_meta=studio_meta)
     print(f"Exported 3D viewer file -> {air_fn}")

@@ -6,7 +6,7 @@ All temperatures are °C above room air. Everything on this page can be reproduc
 
 | Part | Treatment | File |
 |---|---|---|
-| Air flow | D3Q19 Hybrid Regularized-TRT (`Λ = 3/16` in viscous/laminar regime, smooth blend to Regularized LBM in high-Re air) + dimensionless $y^+$ Van Driest wall-damped Smagorinsky LES ($C_s = 0.17$, $A^+ = 26$), half-way bounce-back walls | `solver/lbm_kernel.cl` |
+| Air flow | D3Q19 Hybrid Regularized-TRT (`Λ = 3/16` in viscous/laminar regime, smooth blend to Regularized LBM in high-Re air) + exact 3D-EDT continuous $y^+$ Van Driest wall-damped Smagorinsky LES ($C_s = 0.17$, $A^+ = 26$, 0.125-cell resolution up to 31.875 cells in `lm[c]` bits `20..27`), half-way bounce-back walls, optional Shifted-FP16 (`df = f - wt`) storage (`OAF_FP16=1` / `--fp16`) | `solver/lbm_kernel.cl` |
 | Fans | Actuator disk: quadratic P-Q curve scaled with rpm (Q ~ n, P ~ n²), bench-calibrated rotor loss factor `kex` (thickness-adapted), Rankine-core swirl (blade efficiency 0.55), shell-safe masking | `update_fans_gpu`, `studio/profile_engine.py` |
 | Filters, meshes, fins, cables | 3-axis anisotropic Darcy-Forchheimer resistance (`L` scalar, 3-axis vector, or auto box span); perforated plates after Idelchik | `studio/profile_engine.py` |
 | Heat transport | Mass-flux-consistent 3rd-order Koren TVD finite volumes (`msub=2`, positivity guard), turbulent Prandtl number 0.85, Boussinesq buoyancy | `temp_step` |
@@ -33,10 +33,14 @@ The time step is `dx / us`. `us` is at least 40 m/s and rises automatically for 
 | 2-manifold printable STLs (`x/y/z` extrude, splits, M4 flange) | `non_manifold = 0`, `bad_winding = 0`, `<=210mm` | exact |
 | Three complete PCs | heat / volume balance | 4 % / 3 % (observed ~1 %) |
 | Time step halved (`us` 40 → 80, 4 mm) | PSU flow / GPU & coolant | 5 % / 0.9 °C |
-| Narrow 8-cell channel TRT (`us` 15 vs 45) & wall-damped LES (`Cs=0.17`) | exact Poiseuille & viscosity-independent wall placement | L2 < 0.5 % / drift < 0.2 % / LES < 0.8 % (observed `0.0056%` / `0.008%` / `0.386%`) |
-| Sharp step-heated thermal plume (Koren 3rd-order TVD) | monotone `min(T) >= 0`, front sharpness > 850 K/m, calorimetry | `min_T = 0.0`, `911.8 K/m` (+11.5 % vs Van Leer), `1.27 %` |
+| Narrow 8-cell channel TRT (`us` 15 vs 45) & wall-damped LES (`Cs=0.17`) | exact Poiseuille & viscosity-independent wall placement | L2 < 0.5 % / drift < 0.2 % / LES < 0.8 % (observed `0.0056%` / `0.0108%` / `0.363%`) |
+| Sharp step-heated thermal plume (Koren 3rd-order TVD) | monotone `min(T) >= 0`, front sharpness > 850 K/m, calorimetry | `min_T = 0.0`, `2,139.8 K/m` (+135 % sharper via symmetric pair-moment cancellation fix), `1.28 %` |
 
-All **20/20 tests** pass on NVIDIA RTX 5090 (Windows); core analytical fluid + thermal calorimetry tests also pass on AMD Radeon OpenCL iGPU (`OAF_DEVICE=AMD`). Reproduce the v1.2 → v1.3 accuracy comparison with `python scripts/accuracy_bench.py`.
+All **21/21 tests** pass on NVIDIA RTX 5090 (Windows); core analytical fluid + thermal calorimetry tests also pass on AMD Radeon OpenCL iGPU (`OAF_DEVICE=AMD`). Reproduce the analytical accuracy suite with `python scripts/accuracy_bench.py`.
+
+### Precision modes: FP32 (default) vs Shifted-FP16 (`--fp16` / `OAF_FP16=1`)
+
+In Shifted-FP16 mode, only the non-equilibrium deviation `df_i = f_i - w_i` is stored in IEEE-754 `half` (`vload_half`/`vstore_half`), while all collision, moment, LES, porous, fan, and thermal calculations run in full FP32. On real turbulent PC cases (`atx_mesh_aircooled.json`, `dx=4mm`), Shifted-FP16 cuts population VRAM in half and runs **~2.0× faster** with heat-exchanger temperature differences of only `0.15–0.31 °C` (well inside the ±1.5 °C grid uncertainty). Because very-low-Re laminar acceleration (`bench_poiseuille_wide`) can stall below FP16 ULP, **FP32 remains the default** and `--fp16` is opt-in for turbulent design sweeps and ultra-fine grids.
 
 The balances only show that nothing is lost inside the calculation. They are not an error against a real PC.
 
@@ -83,6 +87,11 @@ To test the model on your PC, run each load for 15–20 minutes, change one thin
 
 ## Release Corrections
 
+- **v1.4**:
+  1. Upgraded Van Driest $y^+$ wall distance from 3-cell Manhattan approximation to **exact $O(N)$ 3D Euclidean Distance Transform (Felzenszwalb-Huttenlocher)** packed into bits `20..27` of `lm[c]` (0.125-cell resolution up to 31.875 cells, zero extra VRAM or kernel bandwidth), improving `wall_les_damping` Linf error by `-15%` (`0.331% → 0.281%`).
+  2. Refactored `lbm_step` to **unrolled symmetric pair-moment reduction** (`s_ij = g_i + g_j`, `d_ij = g_i - g_j`) + interior zero-branch fast path + `restrict` qualifiers: cuts 10 live registers per thread and eliminates asymmetric FP32 round-off cancellation (`poiseuille_wide` L2 error `0.0239% → 0.0137%`, `-43%`; `thermal_plume_tvd` front sharpness `912 → 2,140 K/m`, `2.35×` sharper).
+  3. Switched default 3D workgroup from `{8, 8, 4}` to warp-coalesced **`{64, 2, 1}`** (`{32, 4, 1}` on tiny ducts, overrideable via `OAF_WG`), boosting pure FP32 throughput by up to `+32%`.
+  4. Added opt-in **Shifted-FP16 storage (`--fp16` / `OAF_FP16=1` / Web UI toggle)** for **~2.0× GPU speedup and 50% population VRAM** on turbulent sweeps and ultra-fine grids, plus Windows MSVC auto-detection in `solver/build.py`.
 - **v1.3**:
   1. Upgraded `lbm_step` to **Hybrid Regularized-TRT (`Λ = 3/16`)**: eliminates viscosity-dependent bounce-back wall-slip error in narrow channels/heatsink gaps (8-cell channel L2 error `4.71% → 0.0056%`, viscosity drift `4.96% → 0.008%`) while smoothly blending to oscillation-free Regularized LBM in high-Re turbulent fan/baffle regions.
   2. Added **dimensionless $y^+$ Van Driest wall damping ($A^+ = 26$)** packed into unused bits `20..22` of `lm[c]` (zero extra VRAM), cutting spurious near-wall Smagorinsky drag by 3.4× (`1.30% → 0.386%`) while preserving full LES stability at turbulent wall impingement corners.

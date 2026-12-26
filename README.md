@@ -13,11 +13,12 @@ AIエージェント（Claude Code / Gemini / Codex / Cursor など）と組み�
 ## 主な特徴
 
 - **独自実装のGPU熱流体ソルバー**（`solver/`、MITライセンス）
-  - D3Q19 ハイブリッド正則化-TRT（`Λ = 3/16`）LBM＋無次元 $y^+$ Van Driest 壁面減衰 Smagorinsky LES（最大24個の熱交換器／発熱部品に対応）
+  - D3Q19 ハイブリッド正則化-TRT（`Λ = 3/16`）LBM＋**3D厳密ユークリッド壁距離（EDT）連続 $y^+$ Van Driest 壁面減衰** Smagorinsky LES（最大24個の熱交換器／発熱部品に対応）
+  - 対称ペアモーメント縮約＋ワープコアレス 3D ワークグループ（`64×2×1`）＋オプトイン **Shifted-FP16 モード（`--fp16` / `OAF_FP16=1`）** で **約2.0倍高速・VRAM半減**（既定は厳密 FP32）
   - ファンは静圧と風量の特性曲線（P-Q）とランキン渦コア付き旋回流で表現し、背圧に応じた実風量を計算
   - フィルター、メッシュ、フィンは3軸方向別の圧力損失（Idelchik多孔質モデル）で表現（壁密着ファンでもフィルター抵抗を厳密保護）
   - 質量流束整合の3次精度 Koren TVD 温度移流拡散、半陰解法による安定な熱交換器・パネル放熱、浮力を計算
-  - RTX 5090 で約 3,300〜4,000 MLUPS（4mm格子・12秒分で約75秒、2.5mm格子・約825万セルで約6〜7分）
+  - RTX 5090 で FP32 時に 4mm 格子が数十秒〜、Shifted-FP16（`--fp16`）で約 2× 高速化（2.5mm 超微細格子や大量スイープに最適）
 - **3D可視化＆編集アプリ**（`studio/`、ブラウザーで動作）
   - 最大50万粒の流線、X/Y/Z温度断面、2つの結果のA/B瞬間比較
   - ファンの向き・回転数・発熱量・**3軸回転対応の自由整流板デザイナー**をUI上で編集して再計算
@@ -73,15 +74,16 @@ python studio/server.py
 # プロファイルの密閉性・STL水密性を診断し、クーラー基準風速 u_ref を自動較正
 python scripts/validate_profile.py --profile profiles/atx_mesh_aircooled.json --calibrate-uref --write
 
-# 前面メッシュATX空冷テンプレートを4mm格子で計算
+# 前面メッシュATX空冷テンプレートを4mm格子で計算（高速探索には --fp16 を付与すると約2倍高速・VRAM半減）
 python scripts/run_benchmark.py --profile profiles/atx_mesh_aircooled.json --dx 4 --seconds 10 --tag atx_base
+python scripts/run_benchmark.py --profile profiles/atx_mesh_aircooled.json --dx 2.5 --seconds 10 --tag atx_fine --fp16
 ```
 
 5mm格子はGPU吸気が約4℃ずれることがあるため、最終判断には4mm以下を使ってください。
 
 ### 計算を自分で確かめる
 ```bash
-python tests/run_tests.py                                                # 流体・熱力学解析解、STL2多様体検証、時間刻み安定性など全18項目の自動テスト
+python tests/run_tests.py                                                # 流体・熱力学解析解、STL2多様体検証、時間刻み安定性など全21項目の自動テスト
 python scripts/fan_bench.py                                              # 仮想試験機でファンの特性曲線を確認（全36点 最大偏差6.8%）
 python scripts/convergence.py --profile profiles/my_custom_pc.json       # 格子の細かさによる差
 python scripts/compare_measurement.py --profile profiles/my_custom_pc.json --measured my_measurement.json --fit-ua  # 実測比較・ua較正（手順: docs/real_pc_calibration.md）

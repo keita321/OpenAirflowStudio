@@ -141,6 +141,7 @@ def run_job_thread(req):
         prof = PROFILES[pid]
         name = re.sub(r"[\x00-\x1f]", " ", str(req.get("name", ""))).strip()[:64] or "カスタム計算"
         dx, t_sec = {"fast": (4.0, 6.0), "fine": (3.0, 8.0), "ultra": (2.5, 10.0)}.get(req.get("grid", "fast"), (4.0, 6.0))
+        use_fp16 = bool(req.get("fp16", False))
         rpm_ov = {str(k): _fin(v, 0.0, 15000.0, f"RPM({k})") for k, v in (req.get("rpm") or {}).items()}
         dir_ov = {str(k): (-1 if int(v) < 0 else 1) for k, v in (req.get("dirs") or {}).items()}
 
@@ -177,11 +178,13 @@ def run_job_thread(req):
         avg_start = int(round(steps * 0.65))
 
         kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+        env = dict(os.environ)
+        env["OAF_FP16"] = "1" if use_fp16 else "0"
         proc = subprocess.Popen([str(GPU_EXE), str(bin_fn), str(out_fn), str(steps), str(avg_start), "-"],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, **kw)
         with LOCK:
             JOB["proc"] = proc
-            JOB["step_text"] = f"GPU計算中 ({steps:,}ステップ)..."
+            JOB["step_text"] = f"GPU計算中 ({steps:,}ステップ{', FP16' if use_fp16 else ''})..."
             JOB["progress"] = 10.0
 
         while proc.poll() is None:
@@ -221,7 +224,7 @@ def run_job_thread(req):
             "Tmem": round(o["Tmem"], 2), "Tpch": round(o["Tpch"], 2),
             "Tcase_avg": round(o["Tcase_avg"], 2), "noise_db": o["noise_db"], "sum_rpm": o["sum_rpm"],
             "fan_flows": {f["id"]: round(o.get("Q_" + f["id"], 0.0), 1) for f in prof["fans"]},
-            "c1_modules": mods, "custom_plates": clean_custom_meta, "warnings": I["warnings"],
+            "c1_modules": mods, "custom_plates": clean_custom_meta, "fp16": use_fp16, "warnings": I["warnings"],
         }
         export_air_profile(RESULTS_DIR / air_name, name, prof, r, c, X, Y, Z, o, used_rpm, used_dir,
                            {k: v["watts"] for k, v in hx_meta.items()}, room=room, studio_meta=meta)
@@ -408,7 +411,7 @@ def main(argv=None):
         return 1
 
     url = f"http://127.0.0.1:{chosen}/"
-    print(f"OpenAirflow Studio v1.3.1 running at {url}", flush=True)
+    print(f"OpenAirflow Studio v1.4 running at {url}", flush=True)
     if not no_open:
         open_window(url, app_mode=app_mode)
     try:

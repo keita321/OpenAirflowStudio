@@ -73,6 +73,7 @@ typedef void (CLAPI *cl_prog_cb)(cl_program, void*);
     X(cl_int, clGetProgramBuildInfo, (cl_program, cl_device_id, cl_uint, size_t, void*, size_t*)) \
     X(cl_kernel, clCreateKernel, (cl_program, const char*, cl_int*)) \
     X(cl_mem, clCreateBuffer, (cl_context, cl_mem_flags, size_t, void*, cl_int*)) \
+    X(cl_int, clReleaseMemObject, (cl_mem)) \
     X(cl_int, clSetKernelArg, (cl_kernel, cl_uint, size_t, const void*)) \
     X(cl_int, clEnqueueNDRangeKernel, (cl_command_queue, cl_kernel, cl_uint, const size_t*, const size_t*, const size_t*, cl_uint, const cl_event*, cl_event*)) \
     X(cl_int, clEnqueueReadBuffer, (cl_command_queue, cl_mem, cl_bool, size_t, size_t, void*, cl_uint, const cl_event*, cl_event*)) \
