@@ -3,7 +3,7 @@ OpenAirflow Studio — Universal Profile-Driven Local Desktop Server (MIT Licens
 Serves the WebGL2 3D GUI, generates procedural (or custom) 3D meshes for ANY JSON profile in profiles/,
 runs OpenCL GPU simulations live, and exports 2-manifold 220x220mm split printable STLs.
 """
-import atexit, gzip, json, math, os, re, struct, subprocess, sys, threading, time, urllib.request, webbrowser
+import atexit, base64, gzip, json, math, os, re, struct, subprocess, sys, threading, time, urllib.request, webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,14 +15,15 @@ RESULTS_DIR = ROOT_DIR / "results"
 SHOWCASE_DIR = RESULTS_DIR / "showcase"
 RUNS_DIR = ROOT_DIR / "runs"
 STL_DIR = ROOT_DIR / "stl_exports"
+UPLOADS_DIR = ROOT_DIR / "uploads"
 UI_DIR = STUDIO_DIR / "ui"
 
 sys.path.insert(0, str(STUDIO_DIR))
 from profile_engine import (
-    GPU_EXE, analyze_profile, build_from_profile, detect_cooling_mode,
-    export_air_profile, generate_display_mesh, load_profile, read_out,
+    FAN_SIZE_PRESETS, GPU_EXE, analyze_profile, apply_custom_fans, build_from_profile,
+    detect_cooling_mode, export_air_profile, generate_display_mesh, load_profile, read_out,
 )
-from stl_builder import export_printable_stl_kit, primitives_to_tris
+from stl_builder import export_printable_stl_kit, load_stl_tris, normalize_custom_shape, primitives_to_tris
 
 DEFAULT_PORT = 8790
 LOCK = threading.Lock()
@@ -59,23 +60,84 @@ def _fin(val, lo, hi, label):
 
 
 def _clean_custom_plates(customs):
+    """Validate & normalize all custom baffle/aero shapes (plate, box, curved, fan_flange)."""
     out = []
     for idx, cp in enumerate((customs or [])[:24]):
-        out.append({
-            "name": f"custom_plate_{idx + 1:02d}",
-            "type": "plate",
-            "center": [
-                _fin(cp.get("x", 0.0), -1000.0, 1000.0, "板X"),
-                _fin(cp.get("y", 0.0), -1000.0, 1000.0, "板Y"),
-                _fin(cp.get("z", 200.0), -1000.0, 1500.0, "板Z"),
-            ],
-            "width": _fin(cp.get("width", 80.0), 4.0, 800.0, "板幅"),
-            "length": _fin(cp.get("length", 120.0), 4.0, 800.0, "板長さ"),
-            "thick": _fin(cp.get("thick", 2.8), 1.2, 30.0, "板厚"),
-            "tilt_xz": _fin(cp.get("tilt_xz", 0.0), -180.0, 180.0, "傾きXZ"),
-            "tilt_yz": _fin(cp.get("tilt_yz", 0.0), -180.0, 180.0, "傾きYZ"),
-            "yaw_xy": _fin(cp.get("yaw_xy", 0.0), -180.0, 180.0, "回転XY"),
-        })
+        p = normalize_custom_shape(cp, idx)
+        # Sanity bounds check on numeric fields
+        if p["type"] == "plate":
+            for v in p["center"]:
+                _fin(v, -1500.0, 1500.0, "板中心")
+            _fin(p["width"], 4.0, 900.0, "板幅")
+            _fin(p["length"], 4.0, 900.0, "板長さ")
+            _fin(p["thick"], 1.2, 40.0, "板厚")
+        elif p["type"] == "box":
+            for v in p["box"]:
+                _fin(v, -1500.0, 1500.0, "ボックス座標")
+        elif p["type"].startswith("poly_extrude_"):
+            _fin(p["thick"], 1.4, 40.0, "曲面厚み")
+        elif p["type"] == "fan_flange":
+            for v in p["rect"]:
+                _fin(v, -1500.0, 1500.0, "フランジ座標")
+            for v in p["span"]:
+                _fin(v, -1500.0, 1500.0, "フランジ位置")
+        out.append(p)
+    return out
+
+
+def _clean_custom_fans(raw_fans):
+    if raw_fans is None:
+        return None
+    cleaned = []
+    for idx, cf in enumerate((raw_fans or [])[:32]):
+        if cf.get("deleted") or cf.get("disabled"):
+            continue
+        ctr = cf.get("center") or [cf.get("x", 0.0), cf.get("y", 0.0), cf.get("z", 200.0)]
+        sz = _fin(cf.get("size", 120.0), 40.0, 300.0, "ファンサイズ")
+        entry = dict(cf)
+        entry["center"] = [_fin(ctr[0], -1200.0, 1200.0, "ファンX"),
+                           _fin(ctr[1], -1200.0, 1200.0, "ファンY"),
+                           _fin(ctr[2], -1200.0, 1500.0, "ファンZ")]
+        entry["size"] = sz
+        entry["axis"] = int(cf.get("axis", 1)) % 3
+        entry["dir"] = -1 if int(cf.get("dir", 1)) < 0 else 1
+        if "rpm" in cf and cf["rpm"] is not None:
+            entry["rpm"] = _fin(cf["rpm"], 0.0, 15000.0, "ファンRPM")
+        if "qmax" in cf and cf["qmax"] is not None:
+            entry["qmax"] = _fin(cf["qmax"], 5.0, 2000.0, "ファンQmax")
+        if "pmax" in cf and cf["pmax"] is not None:
+            entry["pmax"] = _fin(cf["pmax"], 1.0, 500.0, "ファンPmax")
+        cleaned.append(entry)
+    return cleaned
+
+
+def _clean_stl_objects(raw_stls):
+    out = []
+    root_res = ROOT_DIR.resolve()
+    for obj in (raw_stls or [])[:8]:
+        rel = str(obj.get("path") or "").strip()
+        if not rel:
+            continue
+        p = (ROOT_DIR / rel).resolve() if not Path(rel).is_absolute() else Path(rel).resolve()
+        if not p.is_relative_to(root_res) or p.suffix.lower() != ".stl" or not p.is_file():
+            continue
+        ctr = obj.get("center") or [obj.get("x", 0.0), obj.get("y", 0.0), obj.get("z", 0.0)]
+        rot = obj.get("rot_deg") or [obj.get("rx", 0.0), obj.get("ry", 0.0), obj.get("rz", 0.0)]
+        item = {
+            "path": str(p.relative_to(root_res)).replace("\\", "/"),
+            "name": str(obj.get("name") or p.name)[:64],
+            "center": [_fin(ctr[0], -1000.0, 1000.0, "STL X"),
+                       _fin(ctr[1], -1000.0, 1000.0, "STL Y"),
+                       _fin(ctr[2], -1000.0, 1000.0, "STL Z")],
+            "length_mm": _fin(obj.get("length_mm", 260.0), 10.0, 1000.0, "STL全長"),
+            "rot_deg": [_fin(rot[0], -360.0, 360.0, "STL RX"),
+                        _fin(rot[1], -360.0, 360.0, "STL RY"),
+                        _fin(rot[2], -360.0, 360.0, "STL RZ")],
+            "color": obj.get("color", [165, 185, 210]),
+        }
+        if obj.get("ground_z") is not None:
+            item["ground_z"] = _fin(obj["ground_z"], -200.0, 500.0, "STL地面Z")
+        out.append(item)
     return out
 
 
@@ -153,6 +215,10 @@ def run_job_thread(req):
                 w_ov[hid] = _fin(req[legacy_k], 0.0, 3000.0, legacy_k)
 
         room = _fin(req.get("room", prof.get("ambient_c", 22.0)), -20.0, 60.0, "室温")
+        custom_fans = _clean_custom_fans(req.get("custom_fans"))
+        stl_objects = _clean_stl_objects(req.get("stl_objects"))
+        wind_speed_ms = _fin(req["wind_speed_ms"], 0.5, 90.0, "風速") if req.get("wind_speed_ms") is not None else None
+        prof_eff = apply_custom_fans(prof, custom_fans)
         mods = [m for m in (req.get("c1_modules") or []) if m in prof.get("baffle_modules", {})]
         raw_customs = req.get("custom_plates") or []
         plate_prims = _clean_custom_plates(raw_customs)
@@ -169,13 +235,17 @@ def run_job_thread(req):
             JOB["progress"] = 5.0
         RUNS_DIR.mkdir(parents=True, exist_ok=True)
         c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir = build_from_profile(
-            prof, dx=dx, rpm_overrides=rpm_ov, dir_overrides=dir_ov, watts_overrides=w_ov, baffles=prims or None
+            prof, dx=dx, rpm_overrides=rpm_ov, dir_overrides=dir_ov, watts_overrides=w_ov,
+            baffles=prims or None, custom_fans=custom_fans, wind_speed_ms=wind_speed_ms, stl_objects=stl_objects or None
         )
+        # Shorter physical duration suffices for wind-tunnel convective pass-through
+        if str(prof.get("mode", "pc_case")).lower() == "wind_tunnel":
+            t_sec = min(t_sec, {"fast": 1.2, "fine": 1.6, "ultra": 2.0}.get(req.get("grid", "fast"), 1.2))
         bin_fn, out_fn = RUNS_DIR / f"{tag}.bin", RUNS_DIR / f"{tag}.out"
         log_fn = Path(str(out_fn) + ".log")
         c.write(bin_fn)
         steps = int(round(t_sec / (c.dx / c.us)))
-        avg_start = int(round(steps * 0.65))
+        avg_start = int(round(steps * 0.60))
 
         kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
         env = dict(os.environ)
@@ -209,24 +279,26 @@ def run_job_thread(req):
             raise RuntimeError((err_s or out_s)[-400:])
 
         r = read_out(out_fn, rho=float(prof.get("rho", 1.19)))
-        o = analyze_profile(prof, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir)
+        o = analyze_profile(prof_eff, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir)
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
         air_name = f"{tag}.air"
-        clean_custom_meta = [
-            {"x": p["center"][0], "y": p["center"][1], "z": p["center"][2],
-             "width": p["width"], "length": p["length"], "thick": p["thick"],
-             "tilt_xz": p["tilt_xz"], "tilt_yz": p["tilt_yz"], "yaw_xy": p["yaw_xy"]}
-            for p in plate_prims
-        ]
         meta = {
             "category": "ユーザー計算結果", "profile_id": pid,
+            "mode": str(prof.get("mode", "pc_case")).lower(),
             "Thx_gpu": round(o["Thx_gpu"], 2), "Tvrm": round(o["Tvrm"], 2),
             "Tmem": round(o["Tmem"], 2), "Tpch": round(o["Tpch"], 2),
             "Tcase_avg": round(o["Tcase_avg"], 2), "noise_db": o["noise_db"], "sum_rpm": o["sum_rpm"],
-            "fan_flows": {f["id"]: round(o.get("Q_" + f["id"], 0.0), 1) for f in prof["fans"]},
-            "c1_modules": mods, "custom_plates": clean_custom_meta, "fp16": use_fp16, "warnings": I["warnings"],
+            "fan_flows": {f["id"]: round(o.get("Q_" + f["id"], 0.0), 1) for f in prof_eff.get("fans", [])},
+            "c1_modules": mods, "custom_plates": raw_customs[:24], "fp16": use_fp16, "warnings": I["warnings"],
         }
-        export_air_profile(RESULTS_DIR / air_name, name, prof, r, c, X, Y, Z, o, used_rpm, used_dir,
+        if custom_fans is not None:
+            meta["custom_fans"] = prof_eff["fans"]
+        if stl_objects:
+            meta["stl_objects"] = stl_objects
+        if "aero" in o:
+            meta["aero"] = o["aero"]
+            meta["wind_speed_ms"] = o["aero"]["wind_speed_ms"]
+        export_air_profile(RESULTS_DIR / air_name, name, prof_eff, r, c, X, Y, Z, o, used_rpm, used_dir,
                            {k: v["watts"] for k, v in hx_meta.items()}, room=room, studio_meta=meta)
         with LOCK:
             JOB.update(state="done", progress=100.0, step_text="完了", saved=air_name, t1=time.time())
@@ -245,14 +317,9 @@ def export_stl_for_profile(pid, mods, customs):
     if pid not in PROFILES:
         raise ValueError(f"不明なプロファイル: {pid}")
     prof = PROFILES[pid]
-    clean_plates = [
-        {"x": p["center"][0], "y": p["center"][1], "z": p["center"][2],
-         "width": p["width"], "length": p["length"], "thick": p["thick"],
-         "tilt_xz": p["tilt_xz"], "tilt_yz": p["tilt_yz"], "yaw_xy": p["yaw_xy"]}
-        for p in _clean_custom_plates(customs)
-    ]
+    clean_prims = _clean_custom_plates(customs)
     out_dir = STL_DIR / f"{pid}_{time.strftime('%Y%m%d_%H%M%S')}"
-    return export_printable_stl_kit(out_dir, prof, mod_ids=mods, custom_plates=clean_plates, max_bed_mm=210.0)
+    return export_printable_stl_kit(out_dir, prof, mod_ids=mods, custom_plates=clean_prims, max_bed_mm=210.0)
 
 
 def make_handler(port):
@@ -290,14 +357,17 @@ def make_handler(port):
             if p == "/":
                 return self.send_data((UI_DIR / "studio.html").read_bytes(), "text/html; charset=utf-8")
             if p == "/api/hello":
-                return self.send_data({"app": "open-airflow-studio", "version": "1.3.1"})
+                return self.send_data({"app": "open-airflow-studio", "version": "2.0.0"})
             if p == "/api/profiles":
                 return self.send_data({
                     pid: {
                         "id": pr["id"], "name": pr["name"], "description": pr.get("description", ""),
+                        "mode": str(pr.get("mode", "pc_case")).lower(),
+                        "wind_speed_ms": float(pr.get("wind_speed_ms", 15.0)),
                         "cooling": detect_cooling_mode(pr),
                         "ambient_c": pr.get("ambient_c", 22.0), "interior": pr["interior"],
-                        "fans": pr["fans"], "labels": pr.get("labels", []),
+                        "fans": pr.get("fans", []), "labels": pr.get("labels", []),
+                        "fan_presets": FAN_SIZE_PRESETS,
                         "baffle_meshes": BAFFLE_MESH_CACHE[pid],
                         "watts": {
                             **{z["hx"]["id"]: z["hx"]["watts"] for z in pr.get("porous_zones", []) if "hx" in z},
@@ -328,7 +398,8 @@ def make_handler(port):
             SEEN[0] = time.time()
             try:
                 n = int(self.headers.get("Content-Length") or 0)
-                if n <= 0 or n >= 500_000:
+                max_body = 35_000_000 if self.path == "/api/upload_stl" else 1_000_000
+                if n <= 0 or n >= max_body:
                     data = {}
                 else:
                     data = json.loads(self.rfile.read(n).decode("utf-8"))
@@ -346,6 +417,43 @@ def make_handler(port):
                         if JOB["proc"] and JOB["proc"].poll() is None:
                             JOB["proc"].terminate()
                     return self.send_data({"ok": True})
+                if self.path == "/api/preview_shapes":
+                    pid = data.get("profile_id", "")
+                    prof = PROFILES.get(pid, {})
+                    prims = []
+                    for mid in (data.get("c1_modules") or []):
+                        if mid in prof.get("baffle_modules", {}):
+                            prims.extend(prof["baffle_modules"][mid]["primitives"])
+                    prims.extend(_clean_custom_plates(data.get("custom_plates") or []))
+                    tris = primitives_to_tris(prims)
+                    verts = [round(float(x), 2) for t in tris for v in t for x in v]
+                    return self.send_data({"ok": True, "verts": verts})
+                if self.path == "/api/preview_mesh":
+                    pid = data.get("profile_id", "")
+                    if pid not in PROFILES:
+                        raise ValueError(f"不明なプロファイル: {pid}")
+                    cf = _clean_custom_fans(data.get("custom_fans"))
+                    stls = _clean_stl_objects(data.get("stl_objects"))
+                    mesh = generate_display_mesh(PROFILES[pid], custom_fans=cf, stl_objects=stls or None)
+                    return self.send_data(mesh)
+                if self.path == "/api/upload_stl":
+                    raw_nm = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(data.get("filename") or "model.stl")).strip("._") or "model.stl"
+                    if not raw_nm.lower().endswith(".stl"):
+                        raw_nm += ".stl"
+                    raw_bytes = base64.b64decode(str(data.get("data_b64") or ""), validate=True)
+                    tris = load_stl_tris(raw_bytes)
+                    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+                    dst = UPLOADS_DIR / f"{time.strftime('%Y%m%d_%H%M%S')}_{raw_nm}"
+                    dst.write_bytes(raw_bytes)
+                    pts = tris.reshape(-1, 3)
+                    span = [round(float(v), 1) for v in (pts.max(0) - pts.min(0))]
+                    return self.send_data({
+                        "ok": True,
+                        "path": str(dst.relative_to(ROOT_DIR)).replace("\\", "/"),
+                        "name": raw_nm,
+                        "tris": int(len(tris)),
+                        "span_mm": span,
+                    })
                 if self.path == "/api/export_stl":
                     res = export_stl_for_profile(data.get("profile_id", "frame4500x_rtx5090_aio360"),
                                                  data.get("c1_modules", []), data.get("custom_plates", []))
@@ -411,7 +519,7 @@ def main(argv=None):
         return 1
 
     url = f"http://127.0.0.1:{chosen}/"
-    print(f"OpenAirflow Studio v1.4 running at {url}", flush=True)
+    print(f"OpenAirflow Studio v2.0 running at {url}", flush=True)
     if not no_open:
         open_window(url, app_mode=app_mode)
     try:

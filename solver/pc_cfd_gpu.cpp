@@ -19,8 +19,31 @@ struct FanSpecCL {
     float A, L, om, eta;
     float c0, c1, c2, pad0;
     float n0, n1, n2, pad1;
-    cl_int sgn, fcnt, pad2, pad3;
+    cl_int sgn, fcnt, use_pq, pad3;
+    float pq[12];
 };
+
+static double eval_fan_pq_host(const FanSpecCL& fs, double qv) {
+    if (!fs.use_pq) {
+        return (qv < 0.0) ? fs.Pmax * (1.0 - fs.a * qv)
+                          : fs.Pmax * (1.0 - fs.a * qv - (1.0 - fs.a) * qv * qv);
+    }
+    if (qv <= 0.0) return fs.Pmax * (fs.pq[0] + (fs.pq[1] - fs.pq[0]) * 8.0 * qv);
+    if (qv >= 1.0) return fs.Pmax * (fs.pq[8] + (fs.pq[8] - fs.pq[7]) * 8.0 * (qv - 1.0));
+    double u = qv * 8.0;
+    int idx = std::min((int)floor(u), 7);
+    double t = u - (double)idx;
+    double y0 = fs.pq[idx], y1 = fs.pq[idx + 1];
+    double ym = (idx > 0) ? fs.pq[idx - 1] : (2.0 * y0 - y1);
+    double yp = (idx < 7) ? fs.pq[idx + 2] : (2.0 * y1 - y0);
+    double d0 = y0 - ym, d1 = y1 - y0, d2 = yp - y1;
+    double m0 = (d0 * d1 > 0.0) ? (2.0 * d0 * d1 / (d0 + d1)) : 0.0;
+    double m1 = (d1 * d2 > 0.0) ? (2.0 * d1 * d2 / (d1 + d2)) : 0.0;
+    if (idx == 0) m0 = d1;
+    if (idx == 7) m1 = d1;
+    double t2 = t * t, t3 = t2 * t;
+    return fs.Pmax * ((2.0*t3 - 3.0*t2 + 1.0)*y0 + (t3 - 2.0*t2 + t)*m0 + (-2.0*t3 + 3.0*t2)*y1 + (t3 - t2)*m1);
+}
 struct FanDynCL {
     float c0, c1, c2, pad0;
     float n0, n1, n2, pad1;
@@ -183,6 +206,12 @@ int main(int ac, char** av) {
         rd(hxU_d, sizeof(double) * file_hmax, h);
         rd(hxM_d, sizeof(double) * file_hmax, h);
     }
+    float fan_pq[32][9] = {{0}};
+    cl_int fan_use_pq[32] = {0};
+    if (fmt >= 3) {
+        rd(fan_pq, sizeof(fan_pq), h);
+        rd(fan_use_pq, sizeof(fan_use_pq), h);
+    }
     fclose(h);
 
     // Build compact cell lists for fans, heat exchangers, and outer shell BCs!
@@ -248,11 +277,11 @@ int main(int ac, char** av) {
                    (float)F[k].A, (float)F[k].L, (float)F[k].om, (float)F[k].eta,
                    (float)F[k].c[0], (float)F[k].c[1], (float)F[k].c[2], 0.f,
                    (float)F[k].n[0], (float)F[k].n[1], (float)F[k].n[2], 0.f,
-                   F[k].sgn, (cl_int)fan_lists[k].size(), 0, 0};
+                   F[k].sgn, (cl_int)fan_lists[k].size(), fan_use_pq[k], 0, {0}};
+        for (int j = 0; j < 9; j++) h_FS[k].pq[j] = fan_pq[k][j];
         h_fq[k] = (float)fq_d[k];
         double qv = fq_d[k] / F[k].Qmax;
-        double p = (qv < 0.0) ? F[k].Pmax * (1.0 - F[k].a * qv)
-                              : F[k].Pmax * (1.0 - F[k].a * qv - (1.0 - F[k].a) * qv * qv);
+        double p = eval_fan_pq_host(h_FS[k], qv);
         double v = fq_d[k] / F[k].A;
         double p_aero = fmax(p, 0.0) + 0.5 * rho0 * v * v;
         p += F[k].kex * 0.5 * rho0 * v * fabs(v);

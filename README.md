@@ -19,14 +19,15 @@ AIエージェント（Claude Code / Gemini / Codex / Cursor など）と組み�
   - フィルター、メッシュ、フィンは3軸方向別の圧力損失（Idelchik多孔質モデル）で表現（壁密着ファンでもフィルター抵抗を厳密保護）
   - 質量流束整合の3次精度 Koren TVD 温度移流拡散、半陰解法による安定な熱交換器・パネル放熱、浮力を計算
   - RTX 5090 で FP32 時に 4mm 格子が数十秒〜、Shifted-FP16（`--fp16`）で約 2× 高速化（2.5mm 超微細格子や大量スイープに最適）
-- **3D可視化＆編集アプリ**（`studio/`、ブラウザーで動作）
-  - 最大50万粒の流線、X/Y/Z温度断面、2つの結果のA/B瞬間比較
-  - ファンの向き・回転数・発熱量・**3軸回転対応の自由整流板デザイナー**をUI上で編集して再計算
-  - 各ファンの実風量（`m³/h`）・メモリ/PCH周辺温度・熱/体積収支の詳細テレメトリを表示
-  - **220×220mmプリンター対応の水密（2-manifold）STLキット**を自動分割・ベッド接地（`Z=0`）して一括書き出し（`studio/stl_builder.py`）
-- **PCを1つのJSONで定義**（`profiles/`）
+- **3D可視化＆インタラクティブ設計アプリ**（`studio/`、ブラウザーで動作）
+  - 最大50万粒の流線、X/Y/Z温度・流速断面、2つの結果のA/B瞬間比較
+  - **ファン自由デザイナー**：ファンの追加・削除・位置移動・サイズ変更（`80〜200mm` プリセット）・風量/静圧/向き/回転数をリアルタイム 3D プレビュー付きで編集
+  - **自由形状整流板＆エアロデザイナー**：3軸回転傾斜板・ブロック/ダクト壁・Catmull-Rom 曲面リブ/翼・M4ファンフランジを好きな場所に配置し、**220×220mmプリンター対応の水密（2-manifold）STLキット**へ自動分割・一括書き出し（`studio/stl_builder.py`）
+  - **汎用3D風洞モード（車・バイク・任意 `.stl` インポート対応）**：PCケース以外にも、車・バイク・ウイング・ヘルメット等の `.stl` 3Dモデルを読み込んで風速（km/h）・抗力係数 `Cd`・ダウンフォース `Cl`・後流減速をGPUで可視化＆比較
+  - **多点 P-Q ファン曲線（9ノット単調 Hermite スプライン）＋自動パレート最適化（`scripts/auto_optimize.py`）**：メーカー実測 P-Q 曲線（ストール屈曲点含む）と、FP16 高速スクリーニング→FP32 厳密検証の冷却×静音パレート探索に対応
+- **PCケースも汎用風洞も1つのJSON（＋任意STL）で定義**（`profiles/`）
   - JSONから計算格子と3D表示を自動生成（CADデータ不要、任意のZ原点・`desk_gap` に対応）
-  - 3種類のテンプレート：パノラマケース＋360mm水冷、前面メッシュATX＋空冷、小型mATX＋240mm水冷
+  - PCケース3テンプレート（パノラマ360水冷・前面メッシュATX空冷・小型mATX水冷）＋ **風洞空力2テンプレート（スポーツカー1/10・スポーツバイク1/5）** を同梱
 
 ---
 
@@ -77,13 +78,16 @@ python scripts/validate_profile.py --profile profiles/atx_mesh_aircooled.json --
 # 前面メッシュATX空冷テンプレートを4mm格子で計算（高速探索には --fp16 を付与すると約2倍高速・VRAM半減）
 python scripts/run_benchmark.py --profile profiles/atx_mesh_aircooled.json --dx 4 --seconds 10 --tag atx_base
 python scripts/run_benchmark.py --profile profiles/atx_mesh_aircooled.json --dx 2.5 --seconds 10 --tag atx_fine --fp16
+
+# 自動パレート最適化（FP16で高速探索 → 上位をFP32で厳密検証）
+python scripts/auto_optimize.py --profile profiles/atx_mesh_aircooled.json --dx 4 --seconds 6 --verify-fp32 2 --export-air
 ```
 
 5mm格子はGPU吸気が約4℃ずれることがあるため、最終判断には4mm以下を使ってください。
 
 ### 計算を自分で確かめる
 ```bash
-python tests/run_tests.py                                                # 流体・熱力学解析解、STL2多様体検証、時間刻み安定性など全21項目の自動テスト
+python tests/run_tests.py                                                # 流体・熱力学解析解、多点P-Q、STL2多様体、風洞空力など全24項目の自動テスト
 python scripts/fan_bench.py                                              # 仮想試験機でファンの特性曲線を確認（全36点 最大偏差6.8%）
 python scripts/convergence.py --profile profiles/my_custom_pc.json       # 格子の細かさによる差
 python scripts/compare_measurement.py --profile profiles/my_custom_pc.json --measured my_measurement.json --fit-ua  # 実測比較・ua較正（手順: docs/real_pc_calibration.md）

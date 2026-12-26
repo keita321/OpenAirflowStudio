@@ -13,7 +13,9 @@ sys.path[:0] = [str(ROOT / "studio"), str(ROOT / "scripts")]
 import profile_engine as pe
 import stl_builder as sb
 
-PROFILES = {p.stem: pe.load_profile(p) for p in sorted((ROOT / "profiles").glob("*.json"))}
+ALL_PROFILES = {p.stem: pe.load_profile(p) for p in sorted((ROOT / "profiles").glob("*.json"))}
+PROFILES = {k: v for k, v in ALL_PROFILES.items() if str(v.get("mode", "pc_case")).lower() != "wind_tunnel"}
+WT_PROFILES = {k: v for k, v in ALL_PROFILES.items() if str(v.get("mode", "pc_case")).lower() == "wind_tunnel"}
 GRIDS = (6.0, 5.0, 4.0, 3.0, 2.5)
 CPU_TESTS = {
     "test_case_is_sealed_except_for_declared_openings",
@@ -25,6 +27,7 @@ CPU_TESTS = {
     "test_coordinate_origin_invariance_and_desk_gap",
     "test_baffle_stls_are_2manifold_split_and_support_all_axes",
     "test_grid_pitch_resilience_custom_profiles",
+    "test_custom_fans_and_freeform_shapes_stl_2manifold",
 }
 
 
@@ -427,6 +430,114 @@ def test_thermal_plume_koren_tvd_monotonicity_and_sharpness():
     dt_exact = W / (pe.RHO_DEFAULT * area * uz_out * pe.CP_AIR)
     dt_out = float(T[50:60, 1:-1, 1:-1].mean()) - float(T[2:6, 1:-1, 1:-1].mean())
     assert abs(dt_out / dt_exact - 1.0) < 0.025, f"plume calorimetry {dt_out:.3f} vs {dt_exact:.3f}"
+
+
+def test_custom_fans_and_freeform_shapes_stl_2manifold():
+    """v2.0 interactive fan designer (add/resize/move) + all 4 freeform shapes (plate, box, curved, fan_flange)
+    must build valid CFD grids and export 100% 2-manifold printable binary STLs."""
+    base = PROFILES["atx_mesh_aircooled"]
+    # Add a resized 140mm custom fan and remove one stock fan
+    cf = copy.deepcopy(base["fans"])
+    cf.append({
+        "id": "extra_140", "name": "追加140mm", "group": "extra_140",
+        "axis": 1, "dir": 1, "center": [0, -140, 260], "size": 140, "rpm": 1100,
+    })
+    shapes = [
+        {"type": "plate", "x": -20, "y": 10, "z": 220, "width": 85, "length": 110, "thick": 2.8, "tilt_yz": 15, "tilt_xz": -5, "yaw_xy": 10},
+        {"type": "box", "x": 30, "y": -40, "z": 180, "sx": 50, "sy": 70, "sz": 14},
+        {"type": "curved", "axis": "x", "x": 0, "y": 40, "z": 260, "span": 95, "length": 100, "arch": 24, "thick": 3.0},
+        {"type": "fan_flange", "axis": 1, "x": 0, "y": 180, "z": 280, "size": 120, "thick": 3.2},
+    ]
+    prims = [sb.normalize_custom_shape(s, i) for i, s in enumerate(shapes)]
+    c, X, Y, Z, I, F, *_ = pe.build_from_profile(base, dx=5.0, baffles=prims, custom_fans=cf)
+    assert "extra_140" in F, f"added custom 140mm fan missing from active list: {F}"
+    assert I["baffle"].sum() > 20, "freeform shapes produced too few solid baffle cells"
+    mesh = pe.generate_display_mesh(base, custom_fans=cf)
+    assert len(mesh["mesh"]) > 0 and len(mesh["edge"]) > 0
+    with tempfile.TemporaryDirectory() as td:
+        kit = sb.export_printable_stl_kit(td, base, mod_ids=[], custom_plates=shapes, max_bed_mm=210.0)
+        assert len(kit["parts"]) == 4
+        for p in kit["parts"]:
+            assert p["non_manifold"] == 0 and p["bad_winding"] == 0 and p["volume_cm3"] > 0, f"bad custom STL: {p}"
+
+
+def test_multipoint_pq_fan_curve():
+    """v2.0 9-knot PCHIP multi-point P-Q curve (with realistic axial stall knee) matches free delivery and load."""
+    from scipy.interpolate import PchipInterpolator
+    pq_norm = [[0.0, 1.0], [0.2, 0.72], [0.35, 0.56], [0.5, 0.50], [0.7, 0.36], [0.85, 0.20], [1.0, 0.0]]
+    Qm, Pm, dx = 92.2, 22.7, 4.0
+    tbl = pe.build_pq_table(pq_norm=pq_norm, qmax=Qm, pmax=Pm)
+    assert len(tbl) == 9 and abs(tbl[0] - 1.0) < 1e-4 and abs(tbl[-1]) < 1e-4
+    interp = PchipInterpolator([p[0] for p in pq_norm], [p[1] for p in pq_norm])
+    kex = pe.kex_for(pe.load_kex(), "top", dx)
+
+    size, bore, hub, th, rpm = 120, 114, 43, 25.0, 1547
+    Lx, Lz = 3.0 * size, 3.6 * size
+    n = [int(Lx / dx) + 2, int(Lx / dx) + 2, int(Lz / dx) + 2]
+    c = pe.Case(*n, dx * 1e-3, gb=0.0, heat=0)
+    X, Y, Z = pe.centers(n[0], dx, -Lx / 2), pe.centers(n[1], dx, -Lx / 2), pe.centers(n[2], dx, -1.4 * size)
+    x, y, z = np.meshgrid(Z, Y, X, indexing="ij")[::-1]
+    rad = np.hypot(x, y)
+    lay = np.abs(z) <= th / 2
+    c.fl[lay & (rad > bore / 2)] = 1; c.fl[lay & (rad <= hub / 2)] = 1
+    m = lay & (rad <= bore / 2) & (rad > hub / 2)
+    w, zt = 1.25 * size, 1.6 * size
+    side = (z > 0) & (z < zt + dx) & (np.maximum(np.abs(x), np.abs(y)) >= w) & (np.maximum(np.abs(x), np.abs(y)) < w + 1.5 * dx)
+    c.fl[side] = 1
+    k = int(np.argmin(np.abs(Z - zt)))
+    lid = np.zeros_like(m); lid[k] = np.maximum(np.abs(x[k]), np.abs(y[k])) < w
+    c.zn[lid] = c.zone(K=(0, 0, 1000.0), D=(300.0, 300.0, 0.0))
+    r0 = np.maximum(np.abs(x), np.abs(y))
+    probe = (z > 1.2 * size) & (z < 1.5 * size) & (r0 < 0.95 * w) & (r0 > 0.8 * w)
+    ctr = [float(np.interp(0, A, np.arange(len(A)))) for A in (X, Y, Z)]
+    c.fan(m, ctr, [0, 0, 1.0], Qm, Pm, kex=kex, rpm=rpm, pq_table=tbl)
+    r = _solve(c, 2.0, tag="unit_mp_pq")
+    q = float(r["Q"][0])
+    p = float(r["p"][probe].mean())
+    p_ref = float(Pm * interp(q / Qm))
+    assert abs(p - p_ref) / Pm < 0.08, f"multi-point P-Q err {100*(p-p_ref)/Pm:+.2f}% of Pmax"
+
+
+def test_wind_tunnel_car_bike_and_stl_voxelizer():
+    """v2.0 universal wind-tunnel mode (car & motorcycle demos + external binary STL voxelizer)
+    produces valid aerodynamics (positive drag Cd_p, wake deficit, rear wing downforce increase) and .air export."""
+    assert "wind_tunnel_car_aero" in WT_PROFILES and "wind_tunnel_bike_aero" in WT_PROFILES
+    # 1. Verify external binary STL load + transform + voxelize on a synthetic wedge STL
+    with tempfile.TemporaryDirectory() as td:
+        stl_fn = Path(td) / "wedge.stl"
+        tris_w = sb.box_tris(-40, 40, -60, 60, 0, 30)
+        sb.write_binary_stl(stl_fn, tris_w, "test wedge")
+        loaded = sb.load_stl_tris(stl_fn)
+        assert len(loaded) == len(tris_w)
+        xf = sb.transform_tris(loaded, center=(0, 0, 0), target_length_mm=160.0, rot_deg=(0, 0, 0), ground_z=10.0)
+        pts = xf.reshape(-1, 3)
+        assert abs(pts[:, 2].min() - 10.0) < 1e-4 and abs((pts[:, 1].max() - pts[:, 1].min()) - 160.0) < 1e-3
+        # Build bike wind tunnel with external STL attached
+        c_b, Xb, Yb, Zb, Ib, *_ = pe.build_from_profile(
+            WT_PROFILES["wind_tunnel_bike_aero"], dx=6.0,
+            stl_objects=[{"path": str(stl_fn), "center": [0, 0, 0], "length_mm": 140.0, "ground_z": 12.0}],
+        )
+        assert Ib["aero_obj"].sum() > 100
+        # Verify display mesh builds cleanly for both car & bike wind tunnels
+        for nm, pr in WT_PROFILES.items():
+            m = pe.generate_display_mesh(pr)
+            assert len(m["mesh"]) > 0, f"{nm} produced empty display mesh"
+
+    # 2. Run GPU wind-tunnel aero test on sports car (baseline vs GT wing)
+    car = WT_PROFILES["wind_tunnel_car_aero"]
+    o_base, x_base = pe.simulate(car, dx=6.0, seconds=0.8, tag="unit_wt_car_base", wind_speed_ms=15.0, fp16=True)
+    wing_prims = car["baffle_modules"]["gt_wing"]["primitives"]
+    o_wing, _ = pe.simulate(car, dx=6.0, seconds=0.8, tag="unit_wt_car_wing", baffles=wing_prims, wind_speed_ms=15.0, fp16=True)
+    ae0, ae1 = o_base["aero"], o_wing["aero"]
+    assert ae0["drag_N"] > 0.0 and 0.1 < ae0["Cd_p"] < 2.5, f"unexpected car drag/Cd: {ae0}"
+    assert ae0["wake_deficit_pct"] > 5.0, f"expected measurable rear wake deficit: {ae0}"
+    assert ae1["downforce_N"] > ae0["downforce_N"], f"GT wing should add downforce: base={ae0['downforce_N']} vs wing={ae1['downforce_N']}"
+    # Verify .air export works in wind-tunnel mode
+    with tempfile.TemporaryDirectory() as td:
+        air_fn = Path(td) / "wt_car.air"
+        pe.export_air_profile(air_fn, "WT Car", car, x_base["r"], x_base["c"], x_base["X"], x_base["Y"], x_base["Z"],
+                              o_base, x_base["rpm"], x_base["dirs"], {})
+        assert air_fn.is_file() and air_fn.stat().st_size > 1000
 
 
 if __name__ == "__main__":

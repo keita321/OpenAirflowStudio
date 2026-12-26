@@ -585,6 +585,87 @@ def write_binary_stl(path, tris, header_text="OpenAirflow Studio 2-Manifold Baff
     return info
 
 
+def normalize_custom_shape(cp, idx=0):
+    """Normalize a UI custom shape (plate, box, curved, or fan_flange) into a standard stl_builder primitive."""
+    tp = str(cp.get("type", "plate")).lower()
+    nm = str(cp.get("name") or f"custom_{tp}_{idx + 1:02d}")
+    if tp == "plate":
+        ctr = cp.get("center") or [cp.get("x", 0.0), cp.get("y", 0.0), cp.get("z", 200.0)]
+        return {
+            "name": nm, "type": "plate",
+            "center": [float(ctr[0]), float(ctr[1]), float(ctr[2])],
+            "width": max(4.0, float(cp.get("width", 80.0))),
+            "length": max(4.0, float(cp.get("length", 120.0))),
+            "thick": max(1.2, float(cp.get("thick", 2.8))),
+            "tilt_xz": float(cp.get("tilt_xz", 0.0)),
+            "tilt_yz": float(cp.get("tilt_yz", 0.0)),
+            "yaw_xy": float(cp.get("yaw_xy", 0.0)),
+        }
+    if tp == "box":
+        if "box" in cp and len(cp["box"]) == 6:
+            bx = [float(v) for v in cp["box"]]
+        else:
+            cx, cy, cz = float(cp.get("x", 0.0)), float(cp.get("y", 0.0)), float(cp.get("z", 200.0))
+            sx = max(2.4, float(cp.get("sx", cp.get("width", 60.0))))
+            sy = max(2.4, float(cp.get("sy", cp.get("length", 100.0))))
+            sz = max(2.4, float(cp.get("sz", cp.get("height", 20.0))))
+            bx = [cx - 0.5 * sx, cx + 0.5 * sx, cy - 0.5 * sy, cy + 0.5 * sy, cz - 0.5 * sz, cz + 0.5 * sz]
+        out = {"name": nm, "type": "box", "box": bx}
+        if cp.get("flange"):
+            out["flange"] = cp["flange"]
+        return out
+    if tp == "curved" or tp.startswith("poly_extrude_"):
+        ax = str(cp.get("axis", tp[-1] if tp.startswith("poly_extrude_") else "x")).lower()
+        if ax not in ("x", "y", "z"):
+            ax = "x"
+        th = max(1.6, float(cp.get("thick", 2.8)))
+        if tp.startswith("poly_extrude_"):
+            return dict(cp, name=nm, thick=th)
+        cx, cy, cz = float(cp.get("x", 0.0)), float(cp.get("y", 0.0)), float(cp.get("z", 200.0))
+        span = max(8.0, float(cp.get("span", cp.get("width", 100.0))))
+        raw_pts = cp.get("pts")
+        if raw_pts and len(raw_pts) >= 2:
+            pts = [[float(p[0]), float(p[1])] for p in raw_pts]
+        else:
+            length = max(12.0, float(cp.get("length", 120.0)))
+            arch = float(cp.get("arch", 25.0))
+            u0, v0 = (cy, cz) if ax == "x" else ((cx, cz) if ax == "y" else (cx, cy))
+            pts = [[u0 - 0.5 * length, v0], [u0, v0 + arch], [u0 + 0.5 * length, v0]]
+        if ax == "x":
+            return {"name": nm, "type": "poly_extrude_x", "x_range": [cx - 0.5 * span, cx + 0.5 * span], "pts_yz": pts, "thick": th}
+        if ax == "y":
+            return {"name": nm, "type": "poly_extrude_y", "y_range": [cy - 0.5 * span, cy + 0.5 * span], "pts_xz": pts, "thick": th}
+        return {"name": nm, "type": "poly_extrude_z", "z_range": [cz - 0.5 * span, cz + 0.5 * span], "pts_xy": pts, "thick": th}
+    if tp == "fan_flange":
+        if "rect" in cp and "span" in cp:
+            return dict(cp, name=nm, type="fan_flange")
+        ax = int(cp.get("axis", 1)) % 3
+        ctr = cp.get("center") or [cp.get("x", 0.0), cp.get("y", 0.0), cp.get("z", 200.0)]
+        cx, cy, cz = float(ctr[0]), float(ctr[1]), float(ctr[2])
+        sz = max(40.0, float(cp.get("size", 120.0)))
+        th = max(2.0, float(cp.get("thick", 3.2)))
+        sp = float(cp.get("hole_spacing", round(sz * 0.875, 1)))
+        bore = float(cp.get("bore", round(sz * 0.90, 1)))
+        u_c, v_c, w_c = ((cy, cz, cx), (cx, cz, cy), (cx, cy, cz))[ax]
+        hs = 0.5 * sz
+        hp = 0.5 * sp
+        holes = [
+            [u_c - hp, v_c - hp, 2.25], [u_c + hp, v_c - hp, 2.25],
+            [u_c + hp, v_c + hp, 2.25], [u_c - hp, v_c + hp, 2.25],
+        ]
+        # Add central bore opening if it has clean margin inside the corner M4 holes
+        if 0.5 * bore + 4.0 < math.hypot(hp, hp) - 2.25 and 0.5 * bore < hs - 2.0:
+            holes.append([u_c, v_c, 0.5 * bore])
+        return {
+            "name": nm, "type": "fan_flange", "axis": ax,
+            "rect": [u_c - hs, u_c + hs, v_c - hs, v_c + hs],
+            "span": [w_c - 0.5 * th, w_c + 0.5 * th],
+            "holes": holes,
+            "size": sz, "thick": th,
+        }
+    raise ValueError(f"Unsupported custom shape type: {tp}")
+
+
 def export_printable_stl_kit(out_dir, profile, mod_ids=None, custom_plates=None, max_bed_mm=210.0):
     """Export print-ready (Z=0 flat, <=210x210mm split, 100% 2-manifold) binary STLs + assembly preview STL."""
     prims = []
@@ -596,17 +677,7 @@ def export_printable_stl_kit(out_dir, profile, mod_ids=None, custom_plates=None,
             for ep in bm[mid].get("print_extras", []):
                 prims.append(dict(ep))
     for idx, cp in enumerate(custom_plates or []):
-        prims.append({
-            "name": f"custom_plate_{idx + 1:02d}",
-            "type": "plate",
-            "center": [float(cp["x"]), float(cp["y"]), float(cp["z"])],
-            "width": float(cp["width"]),
-            "length": float(cp["length"]),
-            "thick": float(cp.get("thick", 2.8)),
-            "tilt_xz": float(cp.get("tilt_xz", 0.0)),
-            "tilt_yz": float(cp.get("tilt_yz", 0.0)),
-            "yaw_xy": float(cp.get("yaw_xy", 0.0)),
-        })
+        prims.append(normalize_custom_shape(cp, idx))
     if not prims:
         raise ValueError("整流板が選択されていません")
 
@@ -653,3 +724,176 @@ def export_printable_stl_kit(out_dir, profile, mod_ids=None, custom_plates=None,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {"dir": str(out_dir), "parts": exported, "assembly": str(asm_fn)}
+
+
+# ==============================================================================
+# Arbitrary External STL Loader, Transform & Fast Vectorized 3D Voxelizer
+# (Enables Wind-Tunnel Aero CFD for Cars, Motorcycles, Wings, Drones, Helmets!)
+# ==============================================================================
+def load_stl_tris(source):
+    """Load binary or ASCII STL from a file path or raw bytes -> (N, 3, 3) float64 triangle array."""
+    raw = source if isinstance(source, (bytes, bytearray)) else Path(source).read_bytes()
+    if len(raw) < 84:
+        raise ValueError("STL file too small")
+    # Detect binary STL by exact byte length check first (handles ASCII headers starting with 'solid' in binary STLs!)
+    n_bin = struct.unpack_from("<I", raw, 80)[0]
+    if 84 + 50 * n_bin == len(raw) and n_bin > 0:
+        dt = np.dtype([("n", "<f4", (3,)), ("v", "<f4", (3, 3)), ("attr", "<u2")])
+        rec = np.frombuffer(raw, dtype=dt, count=n_bin, offset=84)
+        return rec["v"].astype(np.float64).copy()
+    # Fallback: ASCII STL parser
+    text = raw.decode("utf-8", errors="ignore")
+    verts = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("vertex "):
+            parts = s.split()
+            if len(parts) >= 4:
+                verts.append((float(parts[1]), float(parts[2]), float(parts[3])))
+    n_tri = len(verts) // 3
+    if n_tri == 0:
+        raise ValueError("No valid triangles found in STL")
+    return np.asarray(verts[:n_tri * 3], dtype=np.float64).reshape(n_tri, 3, 3)
+
+
+def transform_tris(tris, center=(0.0, 0.0, 0.0), target_length_mm=None, scale=1.0, rot_deg=(0.0, 0.0, 0.0), ground_z=None):
+    """Center, rotate (rx, ry, rz deg), scale (uniform or target_length_mm), and place STL triangles in mm."""
+    arr = np.asarray(tris, dtype=np.float64).copy()
+    if len(arr) == 0:
+        return arr
+    pts = arr.reshape(-1, 3)
+    mn, mx = pts.min(axis=0), pts.max(axis=0)
+    pts -= 0.5 * (mn + mx)
+    rx, ry, rz = [math.radians(float(a)) for a in (rot_deg or (0.0, 0.0, 0.0))]
+    if rx:
+        c, s = math.cos(rx), math.sin(rx)
+        pts = pts @ np.array([[1, 0, 0], [0, c, s], [0, -s, c]], dtype=np.float64)
+    if ry:
+        c, s = math.cos(ry), math.sin(ry)
+        pts = pts @ np.array([[c, 0, -s], [0, 1, 0], [s, 0, c]], dtype=np.float64)
+    if rz:
+        c, s = math.cos(rz), math.sin(rz)
+        pts = pts @ np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]], dtype=np.float64)
+    mn2, mx2 = pts.min(axis=0), pts.max(axis=0)
+    span = mx2 - mn2
+    sc = float(scale)
+    if target_length_mm and float(target_length_mm) > 0 and span.max() > 1e-6:
+        sc = float(target_length_mm) / float(span.max())
+    pts *= sc
+    mn3, mx3 = pts.min(axis=0), pts.max(axis=0)
+    pts -= 0.5 * (mn3 + mx3)
+    cx, cy, cz = [float(v) for v in (center or (0.0, 0.0, 0.0))]
+    pts[:, 0] += cx
+    pts[:, 1] += cy
+    if ground_z is not None:
+        pts[:, 2] += float(ground_z) - pts[:, 2].min()
+    else:
+        pts[:, 2] += cz
+    return pts.reshape(-1, 3, 3)
+
+
+def voxelize_tris_to_grid(tris, X, Y, Z):
+    """Fast vectorized Z-ray parity voxelizer + surface shell fallback for arbitrary 3D STL meshes.
+    Returns boolean mask of shape (nz, ny, nx) matching OpenAirflow's (Z, Y, X) layout."""
+    arr = np.asarray(tris, dtype=np.float64)
+    nz, ny, nx = len(Z), len(Y), len(X)
+    mask = np.zeros((nz, ny, nx), dtype=bool)
+    if len(arr) == 0:
+        return mask
+    dx = float(X[1] - X[0]) if nx > 1 else 4.0
+    x0, y0, z0 = float(X[0]), float(Y[0]), float(Z[0])
+    # Tiny deterministic jitter breaks exact ray-on-edge/vertex degeneracies cleanly
+    jx, jy = 1.37e-4 * dx, 2.71e-4 * dx
+
+    v0 = arr[:, 0, :]
+    v1 = arr[:, 1, :]
+    v2 = arr[:, 2, :]
+    # Accumulate Z-ray crossings per (iy, ix) column using prefix-XOR (parity) directly into a 3D diff grid!
+    parity = np.zeros((nz + 1, ny, nx), dtype=np.uint8)
+    surf = np.zeros((nz, ny, nx), dtype=bool)
+
+    tx_min = np.minimum(np.minimum(v0[:, 0], v1[:, 0]), v2[:, 0])
+    tx_max = np.maximum(np.maximum(v0[:, 0], v1[:, 0]), v2[:, 0])
+    ty_min = np.minimum(np.minimum(v0[:, 1], v1[:, 1]), v2[:, 1])
+    ty_max = np.maximum(np.maximum(v0[:, 1], v1[:, 1]), v2[:, 1])
+
+    ix_lo = np.clip(np.floor((tx_min - x0) / dx).astype(np.int32), 0, nx - 1)
+    ix_hi = np.clip(np.ceil((tx_max - x0) / dx).astype(np.int32), 0, nx - 1)
+    iy_lo = np.clip(np.floor((ty_min - y0) / dx).astype(np.int32), 0, ny - 1)
+    iy_hi = np.clip(np.ceil((ty_max - y0) / dx).astype(np.int32), 0, ny - 1)
+
+    for k in range(len(arr)):
+        a0, a1, a2 = v0[k], v1[k], v2[k]
+        # Mark triangle vertices & centroid on surface mask (guarantees thin/open shells never vanish)
+        for p in (a0, a1, a2, (a0 + a1 + a2) / 3.0):
+            ix_p = int(round((p[0] - x0) / dx))
+            iy_p = int(round((p[1] - y0) / dx))
+            iz_p = int(round((p[2] - z0) / dx))
+            if 0 <= ix_p < nx and 0 <= iy_p < ny and 0 <= iz_p < nz:
+                surf[iz_p, iy_p, ix_p] = True
+
+        x0t, y0t, z0t = a0[0], a0[1], a0[2]
+        e1x, e1y, e1z = a1[0] - x0t, a1[1] - y0t, a1[2] - z0t
+        e2x, e2y, e2z = a2[0] - x0t, a2[1] - y0t, a2[2] - z0t
+        det = e1x * e2y - e1y * e2x
+        if abs(det) < 1e-12:
+            continue
+        inv_det = 1.0 / det
+        xs = X[ix_lo[k]:ix_hi[k] + 1] + jx
+        ys = Y[iy_lo[k]:iy_hi[k] + 1] + jy
+        gx, gy = np.meshgrid(xs, ys)
+        rx = gx - x0t
+        ry = gy - y0t
+        u = (rx * e2y - ry * e2x) * inv_det
+        v = (e1x * ry - e1y * rx) * inv_det
+        hit = (u >= 0.0) & (v >= 0.0) & (u + v <= 1.0)
+        if not hit.any():
+            continue
+        zh = z0t + u[hit] * e1z + v[hit] * e2z
+        hi_y, hi_x = np.nonzero(hit)
+        gi_y = hi_y + iy_lo[k]
+        gi_x = hi_x + ix_lo[k]
+        # Parity toggle at first grid index >= zh
+        iz_s = np.clip(np.ceil((zh - z0) / dx).astype(np.int32), 0, nz)
+        np.bitwise_xor.at(parity, (iz_s, gi_y, gi_x), 1)
+        # Also mark surface cell at zh
+        iz_c = np.clip(np.round((zh - z0) / dx).astype(np.int32), 0, nz - 1)
+        surf[iz_c, gi_y, gi_x] = True
+
+    filled = (np.cumsum(parity[:nz], axis=0) & 1).astype(bool)
+    mask = filled | surf
+    return mask
+
+
+def tris_to_mesh_payload(tris, col=(115, 130, 148), max_tris=20000):
+    """Convert (N,3,3) triangle array into (V, F, col, E) ready for generate_display_mesh()."""
+    arr = np.asarray(tris, dtype=np.float32)
+    if len(arr) == 0:
+        return np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint16), list(col), np.zeros((0, 3), np.float32)
+    if len(arr) > max_tris:
+        step = max(1, len(arr) // max_tris)
+        arr = arr[::step][:max_tris]
+    # Note: uint16 index limit is 65535 vertices -> at most 21845 unshared triangles per mesh chunk
+    if len(arr) > 20000:
+        arr = arr[:20000]
+    V = arr.reshape(-1, 3)
+    F = np.arange(len(V), dtype=np.uint16).reshape(-1, 3)
+    # Extract sharp feature edges only (keeps WebGL2 wireframe clean & fast!)
+    nrm = np.cross(arr[:, 1] - arr[:, 0], arr[:, 2] - arr[:, 0])
+    ln = np.linalg.norm(nrm, axis=1, keepdims=True)
+    nrm = np.divide(nrm, np.maximum(ln, 1e-8))
+    edge_map = {}
+    q = np.round(arr * 20.0).astype(np.int32)
+    edges = []
+    for ti in range(len(arr)):
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            ka, kb = tuple(q[ti, a]), tuple(q[ti, b])
+            key = (ka, kb) if ka < kb else (kb, ka)
+            prev = edge_map.get(key)
+            if prev is None:
+                edge_map[key] = (nrm[ti], arr[ti, a], arr[ti, b])
+            else:
+                if float(np.dot(prev[0], nrm[ti])) < 0.88:
+                    edges.append(prev[1]); edges.append(prev[2])
+    E = np.asarray(edges[:24000], dtype=np.float32) if edges else np.zeros((0, 3), np.float32)
+    return V, F, list(col), E

@@ -1,0 +1,65 @@
+{
+  "id": "wind_tunnel_bike_aero",
+  "name": "風洞モード: スポーツバイク空力 (1/5)",
+  "mode": "wind_tunnel",
+  "description": "汎用3D風洞デモ（1/5スケール・フルカウルスポーツバイク＋ライダー前傾姿勢）。ハイスクリーン・ウイングレット効果の比較や、バイクSTLモデルの読み込みに対応。",
+  "wind_speed_ms": 20.0,
+  "ground_plane": true,
+  "rho": 1.20,
+  "ambient_c": 22.0,
+  "interior": {
+    "x": [-170, 170],
+    "y": [-240, 340],
+    "z": [0, 260]
+  },
+  "solids": [
+    {"name": "front_wheel", "box": [-18, 18, -148, -68, 2, 82], "color": [36, 40, 48]},
+    {"name": "rear_wheel", "box": [-22, 22, 62, 146, 2, 86], "color": [36, 40, 48]},
+    {"name": "engine_chassis", "box": [-36, 36, -68, 72, 26, 112], "color": [74, 82, 94]},
+    {"name": "fuel_tank", "box": [-32, 32, -48, 30, 112, 152], "color": [46, 118, 198]},
+    {"name": "rider_torso_helmet", "box": [-34, 34, -22, 96, 142, 202], "color": [92, 102, 118]}
+  ],
+  "aero_primitives": [
+    {
+      "name": "front_cowl_nose",
+      "type": "poly_extrude_x",
+      "x_range": [-38, 38],
+      "pts_yz": [[-136, 86], [-118, 128], [-82, 154], [-42, 166]],
+      "thick": 10.0,
+      "color": [46, 118, 198]
+    },
+    {
+      "name": "tail_cowl",
+      "type": "poly_extrude_x",
+      "x_range": [-26, 26],
+      "pts_yz": [[52, 116], [105, 134], [156, 142]],
+      "thick": 12.0,
+      "color": [46, 118, 198]
+    }
+  ],
+  "baffle_modules": {
+    "tall_screen": {
+      "label": "ハイウインドスクリーン（防風・ヘルメット整流）",
+      "desc": "フロントカウル上端に曲面ハイスクリーンを追加してライダーへの風圧を軽減",
+      "primitives": [
+        {"name": "touring_screen", "type": "poly_extrude_x", "x_range": [-32, 32], "pts_yz": [[-105, 142], [-78, 178], [-44, 196]], "thick": 4.0}
+      ]
+    },
+    "moto_winglets": {
+      "label": "フロント・エアロウイングレット（左右）",
+      "desc": "フロントカウル側面にMotoGPスタイルのダウンフォース翼を追加",
+      "primitives": [
+        {"name": "winglet_l", "type": "plate", "center": [-58, -96, 116], "width": 38, "length": 34, "thick": 3.5, "tilt_yz": -14, "tilt_xz": 0, "yaw_xy": -12},
+        {"name": "winglet_r", "type": "plate", "center": [58, -96, 116], "width": 38, "length": 34, "thick": 3.5, "tilt_yz": -14, "tilt_xz": 0, "yaw_xy": 12}
+      ]
+    }
+  },
+  "fans": [],
+  "porous_zones": [],
+  "probes": {},
+  "labels": [
+    ["フロントカウル", 0, -125, 130],
+    ["ライダー/ヘルメット", 0, 30, 212],
+    ["テール後流", 0, 195, 120]
+  ]
+}

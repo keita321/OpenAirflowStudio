@@ -42,7 +42,8 @@ typedef struct {
     float A, L, om, eta;
     float c0, c1, c2, pad0;
     float n0, n1, n2, pad1;
-    int sgn, fcnt, pad2, pad3;
+    int sgn, fcnt, use_pq, pad3;
+    float pq[12]; // 9 normalized P/Pmax knots at qv=0, 1/8, ..., 1 (padded to 12 for 16-byte alignment)
 } FanSpecCL;
 
 typedef struct {
@@ -454,6 +455,40 @@ __kernel void lbm_bc_list(
     if (mac) { ux[c] = a1; uy[c] = q1; uz[c] = e1; nt[c] = nt[nb]; rh[c] = r1; }
 }
 
+inline float eval_fan_pq(FanSpecCL fs, float qv) {
+    if (!fs.use_pq) {
+        return (qv < 0.0f) ? fs.Pmax * (1.0f - fs.a * qv)
+                           : fs.Pmax * (1.0f - fs.a * qv - (1.0f - fs.a) * qv * qv);
+    }
+    // 9-knot normalized P-Q table (qv in [0, 1] -> 8 segments, u = qv * 8) with smooth cubic Hermite
+    if (qv <= 0.0f) {
+        float slope0 = (fs.pq[1] - fs.pq[0]) * 8.0f;
+        return fs.Pmax * (fs.pq[0] + slope0 * qv);
+    }
+    if (qv >= 1.0f) {
+        float slope1 = (fs.pq[8] - fs.pq[7]) * 8.0f;
+        return fs.Pmax * (fs.pq[8] + slope1 * (qv - 1.0f));
+    }
+    float u = qv * 8.0f;
+    int idx = min((int)floor(u), 7);
+    float t = u - (float)idx;
+    float y0 = fs.pq[idx], y1 = fs.pq[idx + 1];
+    float ym = (idx > 0) ? fs.pq[idx - 1] : (2.0f * y0 - y1);
+    float yp = (idx < 7) ? fs.pq[idx + 2] : (2.0f * y1 - y0);
+    // Fritsch-Carlson monotone-safe Hermite tangents (preserves stall knees without overshoot)
+    float d0 = y0 - ym, d1 = y1 - y0, d2 = yp - y1;
+    float m0 = (d0 * d1 > 0.0f) ? (2.0f * d0 * d1 / (d0 + d1)) : 0.0f;
+    float m1 = (d1 * d2 > 0.0f) ? (2.0f * d1 * d2 / (d1 + d2)) : 0.0f;
+    if (idx == 0) m0 = d1;
+    if (idx == 7) m1 = d1;
+    float t2 = t * t, t3 = t2 * t;
+    float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
+    float h10 = t3 - 2.0f * t2 + t;
+    float h01 = -2.0f * t3 + 3.0f * t2;
+    float h11 = t3 - t2;
+    return fs.Pmax * (h00 * y0 + h10 * m0 + h01 * y1 + h11 * m1);
+}
+
 // One workgroup per fan: reduces fan velocity & updates P-Q curve entirely on GPU!
 __kernel void update_fans_gpu(
     const int nf, const float us, const float dt, const float dx, const float rho0,
@@ -501,8 +536,7 @@ __kernel void update_fans_gpu(
         if (do_avg) qacc[k] += q_cur;
 
         float qv = q_cur / fmax(fs.Qmax, 1e-9f);
-        float p = (qv < 0.0f) ? fs.Pmax * (1.0f - fs.a * qv)
-                              : fs.Pmax * (1.0f - fs.a * qv - (1.0f - fs.a) * qv * qv);
+        float p = eval_fan_pq(fs, qv);
         float v = q_cur / fmax(fs.A, 1e-9f);
         float p_aero = fmax(p, 0.0f) + 0.5f * rho0 * v * v;
         p += fs.kex * 0.5f * rho0 * v * fabs(v);

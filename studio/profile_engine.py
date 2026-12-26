@@ -14,7 +14,11 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.ndimage import binary_opening, distance_transform_edt, label
 
-from stl_builder import export_printable_stl_kit, primitives_to_tris, rasterize_baffles
+from stl_builder import (
+    export_printable_stl_kit, load_stl_tris, normalize_custom_shape,
+    primitives_to_tris, rasterize_baffles, transform_tris,
+    tris_to_mesh_payload, voxelize_tris_to_grid,
+)
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 SOLVER_DIR = ROOT_DIR / "solver"
@@ -75,6 +79,43 @@ def _fan_override(ov, fid, grp, default):
     return default
 
 
+def build_pq_table(pq_curve=None, pq_norm=None, qmax=1.0, pmax=1.0):
+    """Resample a multi-point manufacturer P-Q curve onto 9 uniform normalized knots qv=0..1 using PCHIP.
+    Accepts either `pq_curve` = [[Q_m3h, P_Pa], ...] at rpm0 or `pq_norm` = [[q/Qmax, P/Pmax], ...].
+    Returns a 9-element list of normalized P/Pmax values, or None if not supplied."""
+    if not pq_curve and not pq_norm:
+        return None
+    pts = []
+    if pq_norm:
+        for q, p in pq_norm:
+            pts.append((float(q), float(p)))
+    else:
+        qm = max(float(qmax), 1e-6)
+        pm = max(float(pmax), 1e-6)
+        for q, p in pq_curve:
+            pts.append((float(q) / qm, float(p) / pm))
+    pts.sort(key=lambda t: t[0])
+    # Deduplicate identical x-coordinates for PchipInterpolator
+    xs, ys = [], []
+    for q, p in pts:
+        if xs and abs(q - xs[-1]) < 1e-6:
+            ys[-1] = p
+        else:
+            xs.append(q)
+            ys.append(p)
+    if len(xs) < 2:
+        return None
+    if xs[0] > 1e-4:
+        xs.insert(0, 0.0); ys.insert(0, 1.0)
+    if xs[-1] < 1.0 - 1e-4:
+        xs.append(1.0); ys.append(0.0)
+    from scipy.interpolate import PchipInterpolator
+    interp = PchipInterpolator(np.asarray(xs, dtype=np.float64), np.asarray(ys, dtype=np.float64), extrapolate=True)
+    knots = np.linspace(0.0, 1.0, 9)
+    vals = [float(v) for v in interp(knots)]
+    return vals
+
+
 class Case:
     def __init__(self, nx, ny, nz, dx, us=40.0, nu=1.55e-5, Cs=0.17, gb=0.0334, rho=RHO_DEFAULT,
                  bc=(1, 1, 1, 1, 1, 1), msub=2, sponge=5, uin=(0, 0, 0), heat=1):
@@ -88,6 +129,7 @@ class Case:
         self.hr = [dx, us, nu, Cs, gb, rho, *uin, heat] + [0.0] * 6
         self.zones = [None]
         self.fans = []
+        self.fan_pq = []
         self.hx = np.zeros(self.sh, np.uint8)
         self.hW = []
         self.hV = []
@@ -108,13 +150,14 @@ class Case:
         assert len(self.zones) <= MAXZ, f"at most {MAXZ} porous/fan zones"
         return len(self.zones) - 1
 
-    def fan(self, mask, c, n, Qmax, Pmax, a=0.55, kex=2.0, rpm=0, eta=0.55, sgn=-1):
+    def fan(self, mask, c, n, Qmax, Pmax, a=0.55, kex=2.0, rpm=0, eta=0.55, sgn=-1, pq_table=None):
         ax = int(np.argmax(np.abs(n)))
         prof = mask.sum(axis=tuple(i for i in range(3) if i != 2 - ax))
         area = float(prof[prof > 0].mean()) * self.dx ** 2
         L_act = float((prof > 0).sum()) * self.dx
         self.fans.append((Qmax / 3600.0, Pmax, a, kex, area, L_act,
                           rpm * 2.0 * np.pi / 60.0, eta if rpm else 0.0, *c, *n, sgn))
+        self.fan_pq.append(list(pq_table)[:9] if pq_table is not None and len(pq_table) >= 9 else None)
         k = len(self.fans) - 1
         self.zn[mask] = self.zone(fan=k)
         return k
@@ -131,7 +174,8 @@ class Case:
     def write(self, fn):
         self.hd[3] = len(self.fans)
         self.hd[12] = len(self.hW)
-        self.hd[13] = 2  # format v2: 24 HX slots + WALL_CODE0=25
+        has_pq = any(t is not None for t in self.fan_pq)
+        self.hd[13] = 3 if has_pq else 2  # format v2: 24 HX slots; v3: + 9-knot P-Q fan curve table
         assert len(self.fans) <= 32, "at most 32 fans"
         with open(fn, "wb") as f:
             f.write(struct.pack("16i", *self.hd))
@@ -148,6 +192,15 @@ class Case:
             f.write(self.hx.tobytes())
             for a in (self.hW, self.hV, self.hU, self.hM):
                 f.write(struct.pack(f"{HX_MAX}d", *(a + [0.0] * (HX_MAX - len(a)))))
+            if has_pq:
+                pq_arr = np.zeros((32, 9), dtype=np.float32)
+                use_arr = np.zeros(32, dtype=np.int32)
+                for i in range(min(32, len(self.fan_pq))):
+                    if self.fan_pq[i] is not None:
+                        pq_arr[i] = self.fan_pq[i][:9]
+                        use_arr[i] = 1
+                f.write(pq_arr.tobytes())
+                f.write(use_arr.tobytes())
 
 
 def read_out(fn, rho=RHO_DEFAULT):
@@ -176,13 +229,69 @@ def load_profile(path):
 
 
 def detect_cooling_mode(profile):
-    """Detect 'liquid' (AIO/radiator) vs 'air' (tower air cooler) from profile metadata or porous zone names."""
+    """Detect 'wind_tunnel', 'liquid' (AIO/radiator) vs 'air' (tower air cooler) from profile metadata."""
+    if str(profile.get("mode", "pc_case")).lower() == "wind_tunnel":
+        return "wind_tunnel"
     if profile.get("cooling"):
         return str(profile["cooling"]).lower()
     names = " ".join(p.get("name", "").lower() for p in profile.get("porous_zones", []))
     if "rad" in names or profile.get("hoses"):
         return "liquid"
     return "air"
+
+
+FAN_SIZE_PRESETS = {
+    80:  {"size": 80,  "bore": 75,  "hub": 28, "thick": 25.0, "qmax": 48.0,  "pmax": 18.0, "rpm0": 2200, "noise_db": 22.0},
+    92:  {"size": 92,  "bore": 86,  "hub": 32, "thick": 25.0, "qmax": 64.0,  "pmax": 20.0, "rpm0": 2000, "noise_db": 22.8},
+    120: {"size": 120, "bore": 114, "hub": 43, "thick": 25.0, "qmax": 102.0, "pmax": 24.0, "rpm0": 1800, "noise_db": 24.5},
+    140: {"size": 140, "bore": 134, "hub": 48, "thick": 25.0, "qmax": 135.0, "pmax": 21.0, "rpm0": 1500, "noise_db": 24.8},
+    160: {"size": 160, "bore": 152, "hub": 54, "thick": 28.0, "qmax": 175.0, "pmax": 20.0, "rpm0": 1350, "noise_db": 25.5},
+    200: {"size": 200, "bore": 190, "hub": 64, "thick": 30.0, "qmax": 230.0, "pmax": 16.0, "rpm0": 1000, "noise_db": 24.0},
+}
+
+
+def apply_custom_fans(profile, custom_fans):
+    """Return a shallow-copied profile with user-edited/added/resized fans applied (non-destructive)."""
+    if custom_fans is None:
+        return profile
+    p2 = dict(profile)
+    cleaned = []
+    for idx, cf in enumerate(custom_fans[:32]):
+        if cf.get("disabled") or cf.get("deleted"):
+            continue
+        sz = max(40.0, min(300.0, float(cf.get("size", 120.0))))
+        preset = FAN_SIZE_PRESETS.get(int(round(sz)), FAN_SIZE_PRESETS[120])
+        scale_area = (sz / float(preset["size"])) ** 2
+        fid = str(cf.get("id") or f"custom_fan_{idx + 1}")
+        grp = str(cf.get("group") or fid)
+        ctr = cf.get("center") or [cf.get("x", 0.0), cf.get("y", 0.0), cf.get("z", 200.0)]
+        cleaned.append({
+            "id": fid,
+            "name": str(cf.get("name") or fid),
+            "group": grp,
+            "axis": int(cf.get("axis", 1)) % 3,
+            "dir": -1 if int(cf.get("dir", 1)) < 0 else 1,
+            "reversible": bool(cf.get("reversible", True)),
+            "center": [float(ctr[0]), float(ctr[1]), float(ctr[2])],
+            "size": sz,
+            "bore": float(cf.get("bore", round(sz * 0.94, 1))),
+            "hub": float(cf.get("hub", round(sz * 0.35, 1))),
+            "thick": max(8.0, min(60.0, float(cf.get("thick", preset["thick"])))),
+            "qmax": max(5.0, float(cf.get("qmax", round(preset["qmax"] * scale_area, 1)))),
+            "pmax": max(1.0, float(cf.get("pmax", preset["pmax"]))),
+            "rpm0": max(200.0, float(cf.get("rpm0", preset["rpm0"]))),
+            "rpm": max(0.0, float(cf.get("rpm", preset["rpm0"] * 0.75))),
+            "noise_db": float(cf.get("noise_db", preset["noise_db"])),
+            "frame": bool(cf.get("frame", True)),
+            "clear_through": float(cf.get("clear_through", 0.0)),
+            "exclude_from_case_noise": bool(cf.get("exclude_from_case_noise", False)),
+            "sgn": int(cf.get("sgn", -1)),
+            **({"pq_curve": cf["pq_curve"]} if cf.get("pq_curve") else {}),
+            **({"pq_norm": cf["pq_norm"]} if cf.get("pq_norm") else {}),
+            **({"color": cf["color"]} if cf.get("color") else {}),
+        })
+    p2["fans"] = cleaned
+    return p2
 
 
 def calc_profile_noise(profile, rpm_overrides=None):
@@ -204,20 +313,52 @@ def apply_baffles(c, x, y, z, dx, baffles, interior):
     return rasterize_baffles(c, x, y, z, dx, baffles, interior)
 
 
-def auto_us(profile, rpm_overrides=None):
+def auto_us(profile, rpm_overrides=None, wind_speed_ms=None):
     """Lattice speed: local peaks reach about twice a fan's free-delivery velocity and must stay well below
-    the lattice sound speed, so strong fans get a proportionally shorter time step."""
+    the lattice sound speed, so strong fans or high wind-tunnel speeds get a proportionally shorter time step."""
     ov, v = rpm_overrides or {}, 0.0
-    for f in profile["fans"]:
+    for f in profile.get("fans", []):
         r = float(_fan_override(ov, f["id"], f["group"], f["rpm"]))
         area_m2 = max(1e-5, math.pi / 4e6 * (float(f["bore"]) ** 2 - float(f["hub"]) ** 2))
         v = max(v, float(f["qmax"]) / 3600.0 * r / max(1.0, float(f["rpm0"])) / area_m2)
-    return max(40.0, 13.0 * v)
+    u_fan = 13.0 * v
+    u_wind = 0.0
+    if str(profile.get("mode", "pc_case")).lower() == "wind_tunnel":
+        ws = float(wind_speed_ms if wind_speed_ms is not None else profile.get("wind_speed_ms", 15.0))
+        u_wind = 12.0 * abs(ws)
+    return max(40.0, u_fan, u_wind)
+
+
+def _resolve_stl_object_tris(obj):
+    raw_path = obj.get("path") or ""
+    if not raw_path:
+        return None
+    p = Path(raw_path)
+    if not p.is_absolute():
+        p = (ROOT_DIR / p).resolve()
+    if not p.is_file():
+        return None
+    tris = load_stl_tris(p)
+    return transform_tris(
+        tris,
+        center=obj.get("center", (0.0, 0.0, 0.0)),
+        target_length_mm=obj.get("length_mm"),
+        scale=float(obj.get("scale", 1.0)),
+        rot_deg=obj.get("rot_deg", (0.0, 0.0, 0.0)),
+        ground_z=obj.get("ground_z"),
+    )
 
 
 def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
-                       watts_overrides=None, baffles=None, us=None):
-    """Build complete CFD Case directly from any JSON profile!"""
+                       watts_overrides=None, baffles=None, us=None,
+                       custom_fans=None, wind_speed_ms=None, stl_objects=None):
+    """Build complete CFD Case directly from any JSON profile (PC case OR universal wind tunnel)!"""
+    profile = apply_custom_fans(profile, custom_fans)
+    mode = str(profile.get("mode", "pc_case")).lower()
+    if mode == "wind_tunnel":
+        return _build_wind_tunnel(profile, dx=dx, rpm_overrides=rpm_overrides, dir_overrides=dir_overrides,
+                                  watts_overrides=watts_overrides, baffles=baffles, us=us,
+                                  wind_speed_ms=wind_speed_ms, stl_objects=stl_objects)
     KEX = load_kex()
     rho = float(profile.get("rho", RHO_DEFAULT))
     I_box = profile["interior"]
@@ -478,7 +619,9 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
         kex_v = kex_for(KEX, kex_kind, dx, thick_mm=th)
         cc = [float(np.interp(ctr[i], A, np.arange(len(A)))) for i, A in enumerate((X, Y, Z))]
         sgn = int(f.get("sgn", -1))
-        c.fan(m, cc, nvec, float(f["qmax"]) * s, float(f["pmax"]) * s * s, kex=kex_v, rpm=r_val, sgn=sgn)
+        pq_tbl = build_pq_table(f.get("pq_curve"), f.get("pq_norm"), float(f["qmax"]), float(f["pmax"]))
+        c.fan(m, cc, nvec, float(f["qmax"]) * s, float(f["pmax"]) * s * s,
+              a=float(f.get("curve_a", 0.55)), kex=kex_v, rpm=r_val, sgn=sgn, pq_table=pq_tbl)
         F.append(fid)
 
     # 7. Fill air pockets that no opening can reach
@@ -556,6 +699,139 @@ def build_from_profile(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
     return c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir
 
 
+def _build_wind_tunnel(profile, dx=4.0, rpm_overrides=None, dir_overrides=None,
+                       watts_overrides=None, baffles=None, us=None,
+                       wind_speed_ms=None, stl_objects=None):
+    """Build an open wind-tunnel CFD Case for cars, motorcycles, wings, drones, or any uploaded .stl."""
+    KEX = load_kex()
+    rho = float(profile.get("rho", RHO_DEFAULT))
+    I_box = profile["interior"]
+    ix0, ix1 = [float(v) for v in I_box["x"]]
+    iy0, iy1 = [float(v) for v in I_box["y"]]
+    iz0, iz1 = [float(v) for v in I_box["z"]]
+    v_wind = float(wind_speed_ms if wind_speed_ms is not None else profile.get("wind_speed_ms", 15.0))
+    v_wind = max(0.5, min(90.0, v_wind))
+    ground_plane = bool(profile.get("ground_plane", True))
+    has_heat = bool(profile.get("heat_sources") or profile.get("components") or
+                    any("hx" in p for p in profile.get("porous_zones", [])))
+
+    o = [ix0, iy0, iz0]
+    n = [int(round((ix1 - ix0) / dx)) + 2, int(round((iy1 - iy0) / dx)) + 2, int(round((iz1 - iz0) / dx)) + 2]
+    X, Y, Z = [centers(n[i], dx, o[i]) for i in range(3)]
+    bc = (1, 1, 3, 1, 0 if ground_plane else 1, 1)  # -Y velocity inlet, +Y open outlet, -Z ground/open
+    c = Case(*n, dx * 1e-3, us=us or auto_us(profile, rpm_overrides, wind_speed_ms=v_wind),
+             Cs=0.17, gb=0.0334 if has_heat else 0.0, rho=rho,
+             bc=bc, msub=2, sponge=6, uin=(0.0, v_wind, 0.0), heat=1 if has_heat else 0)
+    x, y, z = np.meshgrid(Z, Y, X, indexing="ij")[::-1]
+    d = dx * 1e-3
+    c.shell = np.zeros(c.sh, dtype=bool)
+    I = {"openings": [], "warnings": [], "z_desk": iz0, "inner": np.ones(c.sh, bool),
+         "mode": "wind_tunnel", "wind_speed_ms": v_wind}
+
+    def B(b):
+        return (x >= b[0]) & (x < b[1]) & (y >= b[2]) & (y < b[3]) & (z >= b[4]) & (z < b[5])
+
+    def solid(b):
+        idx = []
+        for A, lo, hi in ((X, b[0], b[1]), (Y, b[2], b[3]), (Z, b[4], b[5])):
+            k = np.where((A >= lo) & (A < hi))[0]
+            idx.append(k if len(k) else np.array([int(np.argmin(np.abs(A - 0.5 * (lo + hi))))]))
+        return np.ix_(idx[2], idx[1], idx[0])
+
+    # 1. Ground road surface (z=0)
+    if ground_plane:
+        c.fl[0] = 1
+
+    # 2. Procedural test-object solids & streamlined aero primitives
+    for s in profile.get("solids", []):
+        c.fl[solid(s["box"])] = 1
+    aero_prims = list(profile.get("aero_primitives", []))
+    if aero_prims:
+        apply_baffles(c, x, y, z, dx, aero_prims, I_box)
+
+    # 3. External STL 3D models (cars, motorcycles, aero parts, etc.)
+    all_stls = list(profile.get("stl_objects", [])) + list(stl_objects or [])
+    for obj in all_stls:
+        tris = _resolve_stl_object_tris(obj)
+        if tris is None or len(tris) == 0:
+            I["warnings"].append(f"STL object '{obj.get('path', '?')}' could not be loaded")
+            continue
+        m_stl = voxelize_tris_to_grid(tris, X, Y, Z)
+        if not m_stl.any():
+            I["warnings"].append(f"STL object '{obj.get('path', '?')}' fell outside wind-tunnel bounds")
+        else:
+            c.fl[m_stl] = 1
+
+    # 4. Voids (wheel wells, intakes, radiator ducts)
+    for v in profile.get("voids", []):
+        c.fl[B(v["box"])] = 0
+
+    # 5. Optional porous zones (car radiator / intercooler / grille) & HX
+    hx_meta, total_W = {}, 0.0
+    w_ov = watts_overrides or {}
+    for pz in profile.get("porous_zones", []):
+        bx = pz["box"]
+        m = B(bx)
+        if pz.get("clear_solid", True):
+            c.fl[m] = 0
+        m &= (c.fl == 0)
+        if not m.any():
+            continue
+        raw_L = pz.get("L", "auto")
+        L = [(bx[1] - bx[0]) * 1e-3, (bx[3] - bx[2]) * 1e-3, (bx[5] - bx[4]) * 1e-3] if raw_L in (None, "auto") else raw_L
+        c.zn[m] = c.zone(K=pz["K"], D=pz.get("D", [0.0, 0.0, 0.0]), L=L)
+        if "hx" in pz:
+            hid = pz["hx"]["id"]
+            W_val = float(w_ov.get(hid, pz["hx"]["watts"]))
+            ua = float(pz["hx"]["ua"])
+            c.exch(m, W_val, ua / (m.sum() * d ** 3), float(pz["hx"].get("u_ref", 0.0)), float(pz["hx"].get("m", HX_EXP)))
+            hx_meta[hid] = {"mask": m, "watts": W_val, "ua": ua, "index": len(c.hW) - 1, "r_junction": None}
+            total_W += W_val
+
+    # 6. User-added aero spoilers / diffusers / winglets / custom shapes
+    if baffles:
+        I["baffle"] = apply_baffles(c, x, y, z, dx, baffles, I_box)
+
+    # 7. Optional cooling fans (e.g. radiator puller fan)
+    rpm_ov, dir_ov = rpm_overrides or {}, dir_overrides or {}
+    F, used_rpm, used_dir = [], {}, {}
+    P_grid = (x, y, z)
+    for f in profile.get("fans", []):
+        fid, grp = f["id"], f["group"]
+        r_val = float(_fan_override(rpm_ov, fid, grp, f["rpm"]))
+        d_val = int(_fan_override(dir_ov, fid, grp, f["dir"]))
+        used_rpm[fid] = r_val; used_dir[fid] = d_val
+        ax = int(f["axis"]); ctr = f["center"]
+        size, bore, hub, th = float(f["size"]), float(f["bore"]), float(f["hub"]), float(f.get("thick", 25.0))
+        o2 = [i for i in range(3) if i != ax]
+        dist = [P_grid[i] - ctr[i] for i in range(3)]
+        rad = np.hypot(dist[o2[0]], dist[o2[1]])
+        lay = np.abs(dist[ax]) <= th / 2.0
+        m = lay & (rad <= bore / 2.0) & ((rad > hub / 2.0) if hub > 0.0 else True)
+        if not m.any() or r_val <= 1.0:
+            continue
+        c.fl[m] = 0
+        s = r_val / float(f["rpm0"])
+        nvec = [0.0, 0.0, 0.0]; nvec[ax] = float(d_val)
+        kex_v = kex_for(KEX, "side" if size >= 135 else ("gpu" if size <= 110 else "top"), dx, thick_mm=th)
+        cc = [float(np.interp(ctr[i], A, np.arange(len(A)))) for i, A in enumerate((X, Y, Z))]
+        pq_tbl = build_pq_table(f.get("pq_curve"), f.get("pq_norm"), float(f["qmax"]), float(f["pmax"]))
+        c.fan(m, cc, nvec, float(f["qmax"]) * s, float(f["pmax"]) * s * s,
+              a=float(f.get("curve_a", 0.55)), kex=kex_v, rpm=r_val, sgn=int(f.get("sgn", -1)), pq_table=pq_tbl)
+        F.append(fid)
+
+    # Keep inlet & outlet boundary slabs open so the freestream never gets blocked at the wall
+    c.fl[:, :2, :] = 0
+    c.fl[:, -2:, :] = 0
+    if ground_plane:
+        c.fl[0] = 1
+    obj_mask = (c.fl == 1).copy()
+    if ground_plane:
+        obj_mask[0] = False
+    I["aero_obj"] = obj_mask
+    return c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, used_dir
+
+
 def plate_h(v, L):
     """Mean laminar film coefficient of a plate of length L [m] in air of speed v [m/s]."""
     return 0.664 * math.sqrt(max(v, 1e-3) * L / 1.55e-5) * 0.71 ** (1 / 3) * 0.026 / L
@@ -610,6 +886,47 @@ def analyze_profile(profile, r, c, X, Y, Z, I, F, hx_meta, total_W, used_rpm, us
     db, sr = calc_profile_noise(profile, used_rpm)
     o["noise_db"] = round(db, 2)
     o["sum_rpm"] = sr
+
+    if str(profile.get("mode", "pc_case")).lower() == "wind_tunnel" and "aero_obj" in I:
+        obj = I["aero_obj"]
+        d = float(c.dx)
+        rho = float(profile.get("rho", RHO_DEFAULT))
+        v_wind = float(I.get("wind_speed_ms", profile.get("wind_speed_ms", 15.0)))
+        p = np.asarray(r["p"], dtype=np.float64)
+        ux, uy, uz = [np.asarray(u_, dtype=np.float64) for u_ in r["u"]]
+        speed = np.sqrt(ux * ux + uy * uy + uz * uz)
+        m_f_y = obj[:, 1:, :] & fl[:, :-1, :]
+        m_r_y = obj[:, :-1, :] & fl[:, 1:, :]
+        f_drag_p = float((p[:, :-1, :][m_f_y].sum() - p[:, 1:, :][m_r_y].sum()) * d * d)
+        m_b_z = obj[1:, :, :] & fl[:-1, :, :]
+        m_t_z = obj[:-1, :, :] & fl[1:, :, :]
+        f_lift_p = float((p[:-1, :, :][m_b_z].sum() - p[1:, :, :][m_t_z].sum()) * d * d)
+        a_front = float(obj.any(axis=1).sum() * d * d)
+        q_inf = max(1e-6, 0.5 * rho * v_wind * v_wind)
+        cd_p = f_drag_p / max(1e-9, q_inf * a_front)
+        cl_p = f_lift_p / max(1e-9, q_inf * a_front)
+        ys_obj = np.where(obj.any(axis=(0, 2)))[0]
+        wake_spd = v_wind
+        if len(ys_obj) and ys_obj[-1] + 2 < len(Y) - 2:
+            y_w0 = int(ys_obj[-1]) + 1
+            y_w1 = min(len(Y) - 2, y_w0 + max(4, int(round(80.0 / max(dx_mm, 1.0)))))
+            proj_zx = obj.any(axis=1)
+            wake_m = proj_zx[:, None, :] & fl[:, y_w0:y_w1, :]
+            if wake_m.any():
+                wake_spd = float(speed[:, y_w0:y_w1, :][wake_m].mean())
+        o["aero"] = {
+            "wind_speed_ms": round(v_wind, 2),
+            "wind_speed_kmh": round(v_wind * 3.6, 1),
+            "frontal_area_cm2": round(a_front * 1e4, 2),
+            "drag_N": round(f_drag_p, 4),
+            "lift_N": round(f_lift_p, 4),
+            "downforce_N": round(-f_lift_p, 4),
+            "Cd_p": round(cd_p, 3),
+            "Cl_p": round(cl_p, 3),
+            "u_max_ms": round(float(speed[fl].max()) if fl.any() else v_wind, 2),
+            "wake_speed_ms": round(wake_spd, 2),
+            "wake_deficit_pct": round(max(0.0, (1.0 - wake_spd / max(v_wind, 1e-6)) * 100.0), 1),
+        }
     return o
 
 
@@ -712,10 +1029,12 @@ def _fan_ring_mesh(f, col=(90, 102, 118)):
     return V, F, list(col), E_all
 
 
-def generate_display_mesh(profile):
+def generate_display_mesh(profile, custom_fans=None, stl_objects=None):
     """Generate base.json-compatible WebGL2 mesh+edge payload purely from JSON profile
     (or load custom high-detail display mesh if `display_mesh` or OAF_MESH_<id> exists)."""
-    custom_rel = os.environ.get("OAF_MESH_" + profile["id"]) or profile.get("display_mesh")
+    profile = apply_custom_fans(profile, custom_fans)
+    has_dynamic = (custom_fans is not None) or bool(stl_objects)
+    custom_rel = None if has_dynamic else (os.environ.get("OAF_MESH_" + profile["id"]) or profile.get("display_mesh"))
     if custom_rel:
         p_raw = Path(custom_rel)
         cp = (p_raw if p_raw.is_absolute() else (ROOT_DIR / p_raw)).resolve()
@@ -726,6 +1045,8 @@ def generate_display_mesh(profile):
     edges_all = []
 
     def add_mesh(V, F, col, E):
+        if len(V) == 0 or len(F) == 0:
+            return
         v_i16 = np.clip(np.round(V * 50.0), -32767, 32767).astype("<i2")
         f_u16 = F.astype("<u2")
         meshes.append({
@@ -741,11 +1062,24 @@ def generate_display_mesh(profile):
     _, _, _, E_shell = _box_mesh([x0, x1, y0, y1, z0, z1], [120, 130, 140])
     edges_all.append(E_shell)
 
+    if str(profile.get("mode", "pc_case")).lower() == "wind_tunnel" and profile.get("ground_plane", True):
+        add_mesh(*_box_mesh([x0, x1, y0, y1, z0 - 2.0, z0], [52, 58, 68]))
+
     for s in profile.get("solids", []) + profile.get("late_solids", []):
         if s.get("hide_mesh"):
             continue
         col = s.get("color", [96, 108, 122])
         add_mesh(*_box_mesh(s["box"], col))
+
+    for ap in profile.get("aero_primitives", []):
+        tris = primitives_to_tris([ap])
+        if tris:
+            add_mesh(*tris_to_mesh_payload(tris, col=ap.get("color", [145, 165, 190])))
+
+    for obj in list(profile.get("stl_objects", [])) + list(stl_objects or []):
+        tris = _resolve_stl_object_tris(obj)
+        if tris is not None and len(tris):
+            add_mesh(*tris_to_mesh_payload(tris, col=obj.get("color", [160, 178, 200])))
 
     for pz in profile.get("porous_zones", []):
         if pz.get("color"):
@@ -772,27 +1106,36 @@ def generate_display_mesh(profile):
 def export_air_profile(out_path, name, profile, r, c, X, Y, Z, o, used_rpm, used_dir,
                        watts_map, room=None, studio_meta=None):
     I_box = profile["interior"]
-    desk_gap = max(0.0, float(profile.get("desk_gap", 23.0)))
+    is_wt = str(profile.get("mode", "pc_case")).lower() == "wind_tunnel"
+    desk_gap = 0.0 if is_wt else max(0.0, float(profile.get("desk_gap", 23.0)))
     z_lo = float(I_box["z"][0]) - desk_gap
     k_sl = lambda A, a, b: slice(int(np.argmax(A > a)), max(int(np.argmax(A > a)) + 1, int(np.argmax(A > b)) or len(A)))
-    s = (
-        k_sl(Z, z_lo, I_box["z"][1] + 40.0),
-        k_sl(Y, I_box["y"][0] - 18.0, I_box["y"][1] + 22.0),
-        k_sl(X, I_box["x"][0] - 16.0, I_box["x"][1] + 18.0),
-    )
+    if is_wt:
+        s = (slice(0, len(Z)), slice(0, len(Y)), slice(0, len(X)))
+    else:
+        s = (
+            k_sl(Z, z_lo, I_box["z"][1] + 40.0),
+            k_sl(Y, I_box["y"][0] - 18.0, I_box["y"][1] + 22.0),
+            k_sl(X, I_box["x"][0] - 16.0, I_box["x"][1] + 18.0),
+        )
     v = np.stack([a[s] for a in r["u"]]).astype(np.float32)
     T = np.maximum(r["T"][s], 0.0).astype(np.float32)
     sol = (c.fl == 1)[s]
     h = float(X[1] - X[0])
 
     idx = distance_transform_edt(sol, return_distances=False, return_indices=True)
-    T_p = T[tuple(idx)]
     vm = max(1.0, float(np.percentile(np.abs(v[:, ~sol]), 99.99)))
     q = np.zeros(sol.shape + (4,), np.uint8)
     for k in range(3):
         a = v[k] * ~sol
         q[..., k] = np.round(np.sign(a) * np.sqrt(np.minimum(np.abs(a) / vm, 1.0)) * 127.0) + 128
-    q[..., 3] = np.round(np.clip(T_p, 0.0, 51.0) * 5.0)
+    if is_wt and c.hr[9] <= 0.0:
+        spd = np.sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2)
+        v_ref = max(1.0, float(o.get("aero", {}).get("wind_speed_ms", profile.get("wind_speed_ms", 15.0))))
+        q[..., 3] = np.round(np.clip(spd[tuple(idx)] / (1.6 * v_ref), 0.0, 1.0) * 255.0)
+    else:
+        T_p = T[tuple(idx)]
+        q[..., 3] = np.round(np.clip(T_p, 0.0, 51.0) * 5.0)
 
     head = {
         "name": name,
