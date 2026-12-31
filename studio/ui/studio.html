@@ -120,6 +120,10 @@ html[data-theme="light"] .txt,html[data-theme="light"] .num{background:rgba(255,
 .kv-grid{display:grid;grid-template-columns:1fr auto;gap:4px 10px;font-size:11.5px}
 .kv-grid span:nth-child(odd){color:var(--dim)}.kv-grid span:nth-child(even){font-weight:600;text-align:right}
 .warn-box{background:rgba(255,69,58,.12);border:1px solid rgba(255,69,58,.35);border-radius:8px;padding:7px 9px;font-size:11px;color:var(--red)}
+.ok-box{background:rgba(48,209,88,.11);border:1px solid rgba(48,209,88,.34);border-radius:8px;padding:7px 9px;font-size:11px;color:var(--green)}
+.calc-badge{display:inline-block;font-size:10px;font-weight:650;padding:1px 7px;border-radius:9px;background:rgba(100,210,255,.15);color:var(--teal);border:1px solid rgba(100,210,255,.30);margin-right:6px}
+.ci-sub{font-size:9.8px;color:var(--muted);display:block;margin-top:1px}
+.log-box{max-height:110px;overflow-y:auto;background:rgba(0,0,0,.28);border:1px solid var(--line);border-radius:7px;padding:5px 7px;font:10.5px/1.38 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dim);user-select:text;white-space:pre-wrap}
 .pg-track{height:6px;border-radius:3px;background:var(--fill2);overflow:hidden}.pg-fill{height:100%;background:linear-gradient(90deg,var(--blue),var(--teal));transition:width .3s}
 #toast{position:absolute;top:16px;left:50%;transform:translateX(-50%) translateY(-16px);background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:8px 15px;font-size:12.5px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:20;max-width:75%;text-align:center}
 #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
@@ -199,16 +203,13 @@ const cam = {az: 3.62, el: 0.28, d: 1050, c: [0, 0, 230]};
 const VIEWS = [['立体', 3.62, 0.28], ['ガラス側', Math.PI, 0.04], ['前', Math.PI*1.5, 0.04], ['後ろ', Math.PI*0.5, 0.1], ['上', 3.62, 1.48]];
 
 let PROFILES = {}, CUR_PID = '', ITEMS = [], CUR = null, PIN_ID = null, PREV_ID = null;
-let curTab = 'view', JOB = {state:'idle'}, FAN_EDIT_OPEN = false;
-let SIM = {name:'', grid:'fast', fp16:false, watts:{}, room:22.0, rpm:{}, dirs:{}, c1:[], custom:[], fans:null, wind_speed_ms:15.0, stls:[]};
+let curTab = 'view', JOB = {state:'idle'}, FAN_EDIT_OPEN = false, ADV_OPEN = false, VAL_REPORT = null;
+let SIM = {name:'', grid:'fast', fp16:false, rad:false, pcb:false, twoway:false, watts:{}, room:22.0, rpm:{}, dirs:{}, c1:[], custom:[], fans:null};
 let GL = null;
 let _meshTimer = null, _shapeTimer = null;
 
-function isWindTunnel(pid) { return PROFILES[pid]?.mode === 'wind_tunnel'; }
-
 function coolingLabels(pid) {
   const c = PROFILES[pid]?.cooling;
-  if (c === 'wind_tunnel') return ['抗力係数 Cd', 'ダウンフォース'];
   return c === 'air' ? ['CPUフィン', 'CPU吸気'] : ['CPU水温', 'ラジ吸気'];
 }
 
@@ -227,15 +228,14 @@ function cloneFans(list) {
 
 function resetSimToProfileDefaults(pid) {
   const prof = PROFILES[pid]; if (!prof) return;
+  VAL_REPORT = null;
   SIM = {
-    name: '', grid: 'fast', fp16: false,
+    name: '', grid: 'fast', fp16: false, rad: false, pcb: false, twoway: false,
     watts: {...(prof.watts || {})},
     room: prof.ambient_c ?? 22.0,
     rpm: {}, dirs: {},
     c1: [], custom: [],
     fans: null,
-    wind_speed_ms: prof.wind_speed_ms ?? 15.0,
-    stls: [],
   };
   for (const f of (prof.fans || [])) { SIM.rpm[f.group] = f.rpm; SIM.dirs[f.group] = f.dir; }
 }
@@ -247,9 +247,11 @@ function syncSimFromItem(it) {
   const h = it.h || {}, m = it.meta || {};
   if (h.room != null) SIM.room = +h.room;
   if (m.fp16 != null) SIM.fp16 = !!m.fp16;
-  if (m.wind_speed_ms != null) SIM.wind_speed_ms = +m.wind_speed_ms;
+  if (m.grid_key) SIM.grid = m.grid_key;
+  if (m.rad != null) SIM.rad = !!m.rad;
+  if (m.pcb != null) SIM.pcb = !!m.pcb;
+  if (m.coupling != null) SIM.twoway = (m.coupling === 'twoway');
   if (m.custom_fans) SIM.fans = cloneFans(m.custom_fans);
-  if (m.stl_objects) SIM.stls = m.stl_objects.map(s => ({...s, center:[...(s.center||[0,0,0])], rot_deg:[...(s.rot_deg||[0,0,0])]}));
   if (h.watts) for (const [k, v] of Object.entries(h.watts)) SIM.watts[k] = +v;
   const activeFans = SIM.fans || prof.fans || [];
   if (h.fans) {
@@ -273,7 +275,6 @@ function scheduleDynamicMesh() {
       const mesh = await api('/api/preview_mesh', {
         profile_id: CUR_PID,
         custom_fans: SIM.fans,
-        stl_objects: SIM.stls,
       });
       GL.setProfileMesh(mesh, prof, true);
     } catch (e) {}
@@ -569,37 +570,30 @@ function renderHUD() {
   const diff = ref && ref.id !== CUR.id && pidOf(ref) === pidOf(CUR);
   $('hud-title').textContent = h.name;
   const pills = [];
-  if (isWindTunnel(CUR_PID) && CUR.meta?.aero) {
-    const ae = CUR.meta.aero, rae = diff ? ref.meta?.aero : null;
-    $('hud-sub').textContent = `${h.grid}  •  風速 ${ae.wind_speed_ms} m/s (${ae.wind_speed_kmh} km/h)` + (diff ? `  •  比較基準: ${ref.h.name}` : '');
-    const specs = [
-      ['抗力係数 Cd', 'Cd_p', '', 3, true],
-      ['揚力係数 Cl', 'Cl_p', '', 3, true],
-      ['抗力', 'drag_N', ' N', 3, true],
-      ['ダウンフォース', 'downforce_N', ' N', 3, false],
-      ['最大風速', 'u_max_ms', ' m/s', 1, false],
-      ['後流減速', 'wake_deficit_pct', ' %', 1, true],
-    ];
-    for (const [lbl, k, u, dec, lowerGood] of specs) {
-      const v = ae[k]; if (v == null) continue;
-      const df = (rae && rae[k] != null) ? v - rae[k] : null;
-      const cls = df == null ? '' : (Math.abs(df) < 1e-3 ? 'neu' : ((lowerGood ? df < 0 : df > 0) ? 'good' : 'bad'));
-      pills.push(el('div', {class:'pill blur'}, el('span', {class:'k', textContent:lbl}),
-        el('span', {class:'v'}, v.toFixed(dec), el('small', {style:'font-size:11px;color:var(--dim)', textContent:u}),
-          df != null ? el('span', {class:'d '+cls, textContent:(df>=0?'+':'')+df.toFixed(dec)}) : null)));
-    }
-  } else {
-    const [cpuLbl, cpuInLbl] = coolingLabels(CUR_PID);
-    $('hud-sub').textContent = `${h.grid}  •  室温 ${h.room ?? 22}℃` + (diff ? `  •  比較基準: ${ref.h.name}` : '');
-    const get = (it, k) => k==='water'?it.h.water:k==='rad'?it.h.rad:k==='gpu'?it.h.gpu:(it.meta?.[k]??null);
-    for (const [lbl, k, u, isT] of [[cpuLbl,'water','℃',1],[cpuInLbl,'rad','℃',1],['GPU吸気','gpu','℃',1],['GPUフィン','Thx_gpu','℃',1],['VRM周辺','Tvrm','℃',1],['騒音目安','noise_db','dB',0]]) {
-      const v = get(CUR, k); if (v == null) continue;
-      const rv = diff ? get(ref, k) : null;
-      const df = rv != null ? v - rv : null;
-      pills.push(el('div', {class:'pill blur'}, el('span', {class:'k', textContent:lbl}),
-        el('span', {class:'v'}, (isT?'+':'')+v.toFixed(1), el('small', {style:'font-size:11px;color:var(--dim)', textContent:u}),
-          df != null ? el('span', {class:'d '+(Math.abs(df)<.15?'neu':df<0?'good':'bad'), textContent:(df>=0?'+':'')+df.toFixed(1)}) : null)));
-    }
+  const [cpuLbl, cpuInLbl] = coolingLabels(CUR_PID);
+  const iqTxt = CUR.meta?.les_iq ? `  •  LES-IQ ${(CUR.meta.les_iq.iq_mean*100).toFixed(1)}%` : '';
+  $('hud-sub').replaceChildren(
+    el('span', {class:'calc-badge', textContent:'計算値 (室温差 ΔT)'}),
+    el('span', {textContent:`${h.grid}  •  室温 ${h.room ?? 22}℃${iqTxt}` + (diff ? `  •  比較基準: ${ref.h.name}` : '')})
+  );
+  const get = (it, k) => k==='water'?it.h.water:k==='rad'?it.h.rad:k==='gpu'?it.h.gpu:(it.meta?.[k]??null);
+  const ciKey = {water:'Thx_rad', rad:'Tin_rad', gpu:'Tin_gpu', Thx_gpu:'Thx_gpu', Tvrm:'Tvrm'};
+  for (const [lbl, k, u, isT, unc] of [
+    [cpuLbl,'water','℃',1,1.5],[cpuInLbl,'rad','℃',1,1.5],['GPU吸気','gpu','℃',1,1.5],
+    ['GPUフィン','Thx_gpu','℃',1,1.5],['VRM周辺空気','Tvrm','℃',1,3.0],['騒音指数','noise_db','dB',0,0.5]
+  ]) {
+    const v = get(CUR, k); if (v == null) continue;
+    const rv = diff ? get(ref, k) : null;
+    const df = rv != null ? v - rv : null;
+    const ciObj = ciKey[k] ? CUR.meta?.stats_ci?.[ciKey[k]] : null;
+    const ciTxt = (ciObj && ciObj.ci95 != null) ? `95%CI ±${(+ciObj.ci95).toFixed(2)}℃${ciObj.stationary===false?' (遷移中)':''}` : (isT ? `比較閾値 ±${unc}℃` : '5乗則指標');
+    const inUnc = df != null && Math.abs(df) < unc;
+    const dCls = inUnc ? 'neu' : (df < 0 ? 'good' : 'bad');
+    const dTip = df != null ? (inUnc ? `不確かさ範囲内 (±${unc}${u} 未満は優劣順位付け対象外)` : `基準比 ${(df>=0?'+':'')+df.toFixed(2)}${u}`) : '';
+    pills.push(el('div', {class:'pill blur', title:dTip}, el('span', {class:'k', textContent:lbl}),
+      el('span', {class:'v'}, (isT?'+':'')+v.toFixed(1), el('small', {style:'font-size:11px;color:var(--dim)', textContent:u}),
+        df != null ? el('span', {class:'d '+dCls, textContent:(df>=0?'+':'')+df.toFixed(1)+(inUnc?' (≈)':'')}) : null),
+      el('span', {class:'ci-sub', textContent:ciTxt})));
   }
   $('pills').replaceChildren(...pills);
 }
@@ -608,13 +602,10 @@ function renderList() {
   const frag = document.createDocumentFragment();
   const filtered = ITEMS.filter(x => (x.meta?.profile_id || 'frame4500x_rtx5090_aio360') === CUR_PID);
   const [cpuLbl] = coolingLabels(CUR_PID);
-  const wt = isWindTunnel(CUR_PID);
   frag.append(el('div', {class:'cat-h', textContent:`結果 (${filtered.length}件)`}));
   for (const it of filtered) {
     const pin = el('button', {class:'pin'+(it.id===PIN_ID?' pinned':''), textContent:it.id===PIN_ID?'基準':'比較', onclick:e=>{ e.stopPropagation(); PIN_ID=it.id; renderList(); renderHUD(); }});
-    const subUi = (wt && it.meta?.aero)
-      ? el('div', {class:'sub'}, el('span', {textContent:`Cd ${it.meta.aero.Cd_p.toFixed(3)}`}), el('span', {textContent:`DF ${it.meta.aero.downforce_N.toFixed(2)}N`}))
-      : el('div', {class:'sub'}, el('span', {textContent:`${cpuLbl} +${it.h.water.toFixed(1)}℃`}), el('span', {textContent:`GPU吸気 +${it.h.gpu.toFixed(1)}℃`}));
+    const subUi = el('div', {class:'sub'}, el('span', {textContent:`${cpuLbl} +${it.h.water.toFixed(1)}℃`}), el('span', {textContent:`GPU吸気 +${it.h.gpu.toFixed(1)}℃`}));
     frag.append(el('div', {class:'item'+(CUR&&CUR.id===it.id?' sel':''), onclick:()=>selectItem(it)},
       el('div', {class:'item-top'}, el('span', {class:'item-nm', textContent:it.h.name}), pin), subUi));
   }
@@ -628,7 +619,7 @@ async function selectItem(it) {
   const pid = it.meta?.profile_id || 'frame4500x_rtx5090_aio360';
   if (pid !== CUR_PID && PROFILES[pid]) await switchProfile(pid, true);
   syncSimFromItem(it);
-  if (SIM.fans || SIM.stls.length) scheduleDynamicMesh();
+  if (SIM.fans) scheduleDynamicMesh();
   renderList(); renderHUD();
   $('msg').hidden = false; $('msg').textContent = '3D流体データを展開中...';
   await GL.loadAir(await (await fetch('/api/result/' + it.id)).arrayBuffer());
@@ -666,24 +657,64 @@ function renderInspector() {
       const m = CUR.meta || {}, h = CUR.h || {};
       const detGrid = el('div', {class:'kv-grid'});
       const addKV = (k, v) => { if (v != null) detGrid.append(el('span', {textContent:k}), el('span', {textContent:v})); };
-      if (m.aero) {
-        addKV('風洞気流速度', `${m.aero.wind_speed_ms} m/s (${m.aero.wind_speed_kmh} km/h)`);
-        addKV('前面投影面積', `${m.aero.frontal_area_cm2} cm²`);
-        addKV('圧力抗力 / Cd_p', `${m.aero.drag_N} N / ${m.aero.Cd_p}`);
-        addKV('ダウンフォース / Cl_p', `${m.aero.downforce_N} N / ${m.aero.Cl_p}`);
-        addKV('最大局所風速', `${m.aero.u_max_ms} m/s`);
-        addKV('後流平均速度 / 減速', `${m.aero.wake_speed_ms} m/s (-${m.aero.wake_deficit_pct}%)`);
-      } else {
-        if (m.Tmem != null) addKV('メモリ周辺の空気', `+${(+m.Tmem).toFixed(1)} ℃`);
-        if (m.Tpch != null) addKV('チップセット周辺の空気', `+${(+m.Tpch).toFixed(1)} ℃`);
-        if (m.Tcase_avg != null) addKV('ケース内平均空気温度', `+${(+m.Tcase_avg).toFixed(1)} ℃`);
-        if (m.sum_rpm != null) addKV('ケースファン合計回転数', `${m.sum_rpm} rpm`);
-        if (h.wall_loss_w != null) addKV('パネル表面放熱', `${h.wall_loss_w} W`);
-        if (h.heat != null) addKV('内部熱収支 / 体積収支', `${(h.heat*100).toFixed(1)}% / ${((h.mass||0)*100).toFixed(1)}%`);
-      }
-      const detCard = el('div', {class:'sec-card'}, el('h3', {textContent: m.aero ? '風洞・空力テレメトリ' : '詳細テレメトリ（室温からの上昇）'}), detGrid);
+      if (m.Tmem != null) addKV('メモリ周辺の空気', `+${(+m.Tmem).toFixed(1)} ℃`);
+      if (m.Tpch != null) addKV('チップセット周辺の空気', `+${(+m.Tpch).toFixed(1)} ℃`);
+      if (m.Tcase_avg != null) addKV('ケース内平均空気温度', `+${(+m.Tcase_avg).toFixed(1)} ℃`);
+      if (m.sum_rpm != null) addKV('ケースファン合計回転数', `${m.sum_rpm} rpm`);
+      if (m.system_noise_prox_db != null) addKV('システム騒音目安 (近接補正込)', `${(+m.system_noise_prox_db).toFixed(1)} dB`);
+      if (h.wall_loss_w != null) addKV('パネル表面放熱', `${h.wall_loss_w} W`);
+      if (h.heat != null) addKV('保存則チェック (熱 / 体積不均衡)', `${(h.heat*100).toFixed(1)}% / ${((h.mass||0)*100).toFixed(1)}%`);
+      if (m.mlups != null) addKV('GPU ソルバー速度', `${(+m.mlups).toLocaleString()} MLUPS (${m.fp16?'FP16':'FP32'})`);
+      const detCard = el('div', {class:'sec-card'}, el('h3', {textContent:'詳細テレメトリ（計算値・室温差 ΔT）'}), detGrid);
       if (m.warnings?.length) detCard.append(el('div', {class:'warn-box', textContent:'⚠ ' + m.warnings.join(' / ')}));
+      if (CUR.deletable) {
+        detCard.append(el('button', {class:'btn-del', style:'width:100%;height:28px;margin-top:4px', textContent:'🗑 このユーザー計算結果を削除', onclick:async()=>{
+          if (!confirm(`「${h.name}」を削除しますか？`)) return;
+          try {
+            await api('/api/delete_result', {id: CUR.id});
+            toast('計算結果を削除しました');
+            ITEMS = await api('/api/list');
+            if (PIN_ID === CUR.id) PIN_ID = null;
+            const next = ITEMS.find(x => (x.meta?.profile_id || 'frame4500x_rtx5090_aio360') === CUR_PID) || ITEMS[0] || null;
+            if (next) await selectItem(next); else await switchProfile(CUR_PID, false);
+          } catch (e) { toast(e.message, 4500); }
+        }}));
+      }
       cards.push(detCard);
+
+      if (m.les_iq || m.stats_ci) {
+        const vv = el('div', {class:'kv-grid'});
+        const addVV = (k, v) => { if (v != null) vv.append(el('span', {textContent:k}), el('span', {textContent:v})); };
+        if (m.les_iq) {
+          addVV('LES-IQ 平均 / p10', `${(m.les_iq.iq_mean*100).toFixed(1)}% / ${(m.les_iq.iq_p10*100).toFixed(1)}%`);
+          addVV('渦粘性比 ν_t / ν (平均 / p90)', `${m.les_iq.nu_t_ratio_mean} / ${m.les_iq.nu_t_ratio_p90}`);
+        }
+        if (m.stats_ci) {
+          for (const [ck, clbl] of [['Thx_gpu','GPUフィン 95%CI'],['Tin_gpu','GPU吸気 95%CI'],['Thx_rad','CPU/ラジ 95%CI'],['Tvrm','VRM空気 95%CI'],['Tmem','メモリ空気 95%CI']]) {
+            const s = m.stats_ci[ck];
+            if (s && s.ci95 != null) addVV(clbl, `±${(+s.ci95).toFixed(2)}℃ (${s.stationary?'定常':'遷移'} N_eff=${Math.round(s.n_eff||0)})`);
+          }
+        }
+        cards.push(el('div', {class:'sec-card'}, el('h3', {textContent:'V&V 乱流統計・格子解像度診断'}), vv,
+          el('p', {textContent:'※ 順位付け目安: GPU/クーラント ±1.5℃、VRM/メモリ空気 ±3.0℃ 未満の差は格子不確かさ範囲内として扱います。'})));
+      }
+
+      if (m.radiation_summary || m.pcb_summary) {
+        const cg = el('div', {class:'kv-grid'});
+        const addC = (k, v) => { if (v != null) cg.append(el('span', {textContent:k}), el('span', {textContent:v})); };
+        if (m.radiation_summary) {
+          addC('GPU背面 放射放熱合計', `${m.radiation_summary.Q_rad_total_W} W (内部 ${m.radiation_summary.Q_rad_internal_W} W)`);
+          addC('筐体パネルへの放射', `${m.radiation_summary.Q_rad_to_panels_W} W`);
+        }
+        if (m.pcb_summary) {
+          addC('基板 PCB ΔT (平均 / 最大)', `+${m.pcb_summary.T_pcb_avg_C} / +${m.pcb_summary.T_pcb_max_C} ℃`);
+          for (const [cid, ct] of Object.entries(m.pcb_summary.components_pcb_C || {})) addC(`基板 ${cid.toUpperCase()} ΔT`, `+${ct} ℃`);
+        }
+        if (m.twoway_feedback) {
+          addC('Two-way 連成反復', `${m.twoway_feedback.outer_iters}回 (Δmax=${m.twoway_feedback.max_delta_C ?? 0}℃)`);
+        }
+        cards.push(el('div', {class:'sec-card'}, el('h3', {textContent:'放射・基板熱伝導 (推定物性 assumed: true)'}), cg));
+      }
 
       if (m.fan_flows && Object.keys(m.fan_flows).length) {
         const fg = el('div', {class:'kv-grid'});
@@ -697,7 +728,7 @@ function renderInspector() {
     body.replaceChildren(...cards);
   } else {
     scheduleBafflePreview(CUR_PID, SIM.c1, SIM.custom);
-    const I = prof.interior, wt = isWindTunnel(CUR_PID);
+    const I = prof.interior;
     const activeFans = SIM.fans || prof.fans || [];
     const presets = prof.fan_presets || {};
 
@@ -828,23 +859,57 @@ function renderInspector() {
     });
 
     const nmInp = el('input', {class:'txt', placeholder:'計算タイトル (任意)', value:SIM.name, oninput:e=>SIM.name=e.target.value});
-    const gSeg = mkSeg([['fast','標準 4mm'],['fine','精密 3mm'],['ultra','超高精細 2.5mm']], SIM.grid, g=>SIM.grid=g);
-    const pSeg = mkSeg([[false,'FP32 厳密（既定）'],[true,'FP16 2×高速・VRAM半減']], !!SIM.fp16, v=>SIM.fp16=v);
+    const gSeg = mkSeg([['fast','4mm'],['fine','3mm'],['ultra','2.5mm'],['extreme','極限 2mm']], SIM.grid, g=>SIM.grid=g);
+    const pSeg = mkSeg([[false,'FP32 厳密（既定）'],[true,'FP16 高速・省VRAM']], !!SIM.fp16, v=>SIM.fp16=v);
+
+    const advCard = el('div', {class:'sec-card'},
+      el('h3', {}, '高度物理・検証ツール',
+        el('button', {class:'btn-sec', style:'height:24px;padding:0 8px', textContent: ADV_OPEN ? '閉じる' : '展開', onclick:()=>{ ADV_OPEN = !ADV_OPEN; renderInspector(); }})
+      ),
+      ...(ADV_OPEN ? [
+        el('p', {textContent:'放射率・基板熱伝導率は代表推定値 (assumed: true) として計算します。'}),
+        el('label', {class:'row-sp'}, el('span', {style:'font-size:12px', textContent:'内部熱放射モデル (OAF_RAD)'}),
+          el('input', {type:'checkbox', class:'sw', checked:!!SIM.rad, onchange:e=>{ SIM.rad=e.target.checked; renderInspector(); }})),
+        el('label', {class:'row-sp'}, el('span', {style:'font-size:12px', textContent:'基板異方性熱伝導 (OAF_PCB)'}),
+          el('input', {type:'checkbox', class:'sw', checked:!!SIM.pcb, onchange:e=>{ SIM.pcb=e.target.checked; renderInspector(); }})),
+        (SIM.rad || SIM.pcb) ? el('label', {class:'row-sp'}, el('span', {style:'font-size:12px', textContent:'双方向連成フィードバック (twoway)'}),
+          el('input', {type:'checkbox', class:'sw', checked:!!SIM.twoway, onchange:e=>{ SIM.twoway=e.target.checked; }})) : null
+      ] : []),
+      el('button', {class:'btn-sec', textContent:'🔍 プロファイル密閉・開口部・水密STL検査', onclick:async()=>{
+        try {
+          VAL_REPORT = await api('/api/validate', {
+            profile_id:CUR_PID, grid:SIM.grid, rpm:SIM.rpm, dirs:SIM.dirs, watts:SIM.watts,
+            c1_modules:SIM.c1, custom_plates:SIM.custom, custom_fans:SIM.fans,
+          });
+          renderInspector();
+          toast(VAL_REPORT.ok ? '検査合格: 密閉・開口・水密STLすべて正常' : `検査完了: 要確認 ${VAL_REPORT.warnings.length}件`);
+        } catch (e) { toast(e.message, 5000); }
+      }}),
+      VAL_REPORT ? el('div', {class: VAL_REPORT.ok ? 'ok-box' : 'warn-box'},
+        el('div', {textContent:`格子 ${VAL_REPORT.grid_shape.join('×')} (${(VAL_REPORT.fluid_cells/1e6).toFixed(2)}M 流体セル) / 総発熱 ${VAL_REPORT.total_W} W / 封鎖ポケット ${VAL_REPORT.pocket_cells} セル / STL水密: ${VAL_REPORT.stl_watertight?'OK':'NG'}`}),
+        ...(VAL_REPORT.warnings.length ? [el('div', {style:'margin-top:4px', textContent:'⚠ ' + VAL_REPORT.warnings.join(' / ')})] : [])
+      ) : null
+    );
 
     const runCard = el('div', {class:'sec-card'});
     if (JOB.state === 'run') {
-      runCard.append(el('b', {textContent:JOB.step_text}), el('div', {class:'pg-track'}, el('div', {class:'pg-fill', style:`width:${JOB.progress}%`})),
-        el('button', {class:'btn-sec', textContent:'中止', onclick:()=>api('/api/stop',{})}));
+      const secTxt = JOB.sec ? ` (${JOB.sec.toFixed(1)}s)` : '';
+      const logTail = (JOB.log && JOB.log.length) ? el('div', {class:'log-box', textContent:JOB.log.slice(-8).join('\n')}) : null;
+      runCard.append(
+        el('b', {textContent:JOB.step_text + secTxt}),
+        el('div', {class:'pg-track'}, el('div', {class:'pg-fill', style:`width:${JOB.progress}%`})),
+        logTail,
+        el('button', {class:'btn-sec', textContent:'中止', onclick:()=>api('/api/stop',{})})
+      );
     } else {
-      runCard.append(nmInp, gSeg, pSeg, el('button', {class:'btn-pri', textContent: wt ? '▶ GPU で風洞空力計算を実行' : '▶ GPU で熱流体計算を実行', onclick:async ()=>{
+      runCard.append(nmInp, gSeg, pSeg, el('button', {class:'btn-pri', textContent:'▶ GPU で熱流体計算を実行', onclick:async ()=>{
         try {
           await api('/api/run', {
             profile_id:CUR_PID, name:SIM.name||prof.name, grid:SIM.grid, fp16:!!SIM.fp16,
+            rad:!!SIM.rad, pcb:!!SIM.pcb, coupling:SIM.twoway?'twoway':'oneway',
             rpm:SIM.rpm, dirs:SIM.dirs, watts:SIM.watts, room:SIM.room,
             c1_modules:SIM.c1, custom_plates:SIM.custom,
             custom_fans: SIM.fans,
-            wind_speed_ms: wt ? SIM.wind_speed_ms : null,
-            stl_objects: SIM.stls,
           });
           toast('GPU計算を開始しました'); pollJob();
         } catch (e) { toast(e.message, 5000); }
@@ -853,71 +918,27 @@ function renderInspector() {
 
     const secCards = [];
 
-    if (wt) {
-      // Wind tunnel speed + custom STL object uploader (cars, bikes, wings, anything!)
-      const wtCard = el('div', {class:'sec-card'},
-        el('h3', {textContent:'風洞・気流設定（車・バイク・汎用）'}),
-        mkSlider('風洞風速', 3, 60, 1, SIM.wind_speed_ms, v=>`${v} m/s (${(v*3.6).toFixed(0)} km/h)`, v=>{ SIM.wind_speed_ms = v; })
-      );
-      const fileInp = el('input', {type:'file', accept:'.stl', style:'display:none', onchange:async e=>{
-        const file = e.target.files?.[0]; if (!file) return;
-        try {
-          const buf = await file.arrayBuffer();
-          let bin = ''; const u8a = new Uint8Array(buf);
-          for (let i=0;i<u8a.length;i+=8192) bin += String.fromCharCode(...u8a.subarray(i, i+8192));
-          const res = await api('/api/upload_stl', {filename:file.name, data_b64:btoa(bin)});
-          SIM.stls.push({
-            path: res.path, name: res.name,
-            center: [0, 0, 0], length_mm: 280, rot_deg: [0, 0, 0], ground_z: 4, color: [168, 186, 210],
-          });
-          toast(`STL読込完了: ${res.name} (${res.tris.toLocaleString()} tris)`, 4000);
-          scheduleDynamicMesh(); renderInspector();
-        } catch (err) { toast('STL読込エラー: ' + err.message, 5000); }
-      }});
-      const stlCards = SIM.stls.map((st, idx) => {
-        const upStl = fn => { fn(st); scheduleDynamicMesh(); };
-        return el('div', {class:'plate-card', style:'background:rgba(48,209,88,.06);border-color:rgba(48,209,88,.3)'},
-          el('div', {class:'row-sp'},
-            el('b', {style:'font-size:11.5px;color:var(--green)', textContent:`STL: ${st.name}`}),
-            el('button', {class:'btn-del', textContent:'✕ 削除', onclick:()=>{ SIM.stls.splice(idx, 1); scheduleDynamicMesh(); renderInspector(); }})
-          ),
-          el('div', {class:'plate-grid'},
-            mkNumInput('全長 mm', st.length_mm, 10, v=>upStl(s=>{ s.length_mm=Math.max(20,v); })),
-            mkNumInput('X [mm]', st.center[0], 5, v=>upStl(s=>{ s.center[0]=v; })),
-            mkNumInput('Y [mm]', st.center[1], 5, v=>upStl(s=>{ s.center[1]=v; })),
-            mkNumInput('地上高 Z', st.ground_z ?? 4, 2, v=>upStl(s=>{ s.ground_z=v; })),
-            mkNumInput('回転X°', st.rot_deg[0], 5, v=>upStl(s=>{ s.rot_deg[0]=v; })),
-            mkNumInput('回転Z°', st.rot_deg[2], 5, v=>upStl(s=>{ s.rot_deg[2]=v; }))
-          )
-        );
-      });
-      wtCard.append(fileInp, el('button', {class:'btn-sec', textContent:'⬆ 任意の .stl 3Dモデルを読み込む（車・バイク等）', onclick:()=>fileInp.click()}), ...stlCards);
-      secCards.push(wtCard);
-    }
-
     // Fan control + Fan Designer card
     const cx0 = Math.round((I.x[0]+I.x[1])/2), cy0 = Math.round((I.y[0]+I.y[1])/2), cz0 = Math.round((I.z[0]+I.z[1])/2);
-    if (!wt || activeFans.length > 0 || FAN_EDIT_OPEN) {
-      secCards.push(el('div', {class:'sec-card'},
-        el('h3', {}, 'ファン設定・自由追加',
-          el('div', {style:'display:flex;gap:4px'},
-            el('button', {class:'btn-sec', style:'height:24px;padding:0 7px', textContent: FAN_EDIT_OPEN ? '閉じる' : '⚙ 編集/追加', onclick:()=>{ FAN_EDIT_OPEN = !FAN_EDIT_OPEN; renderInspector(); }}),
-            el('button', {class:'btn-sec', style:'height:24px;padding:0 7px', textContent:'↺', title:'初期値に戻す', onclick:()=>{ resetSimToProfileDefaults(CUR_PID); scheduleDynamicMesh(); scheduleBafflePreview(CUR_PID, SIM.c1, SIM.custom); renderInspector(); }})
-          )
-        ),
-        ...fanRows,
-        FAN_EDIT_OPEN ? el('button', {class:'btn-sec', textContent:'＋ 新規ファンを追加 (120mm)', onclick:()=>{
-          const list = ensureEditableFans();
-          const id = `custom_fan_${list.length + 1}`;
-          list.push({id, name:`追加ファン #${list.length+1}`, group:id, axis:1, dir:1, reversible:true, center:[cx0, cy0, cz0], size:120, bore:114, hub:43, thick:25, qmax:102, pmax:24, rpm0:1800, rpm:1300, noise_db:24.5, frame:true});
-          SIM.rpm[id] = 1300; SIM.dirs[id] = 1;
-          scheduleDynamicMesh(); renderInspector();
-        }}) : null,
-        ...fanDesignerCards
-      ));
-    }
+    secCards.push(el('div', {class:'sec-card'},
+      el('h3', {}, 'ファン設定・自由追加',
+        el('div', {style:'display:flex;gap:4px'},
+          el('button', {class:'btn-sec', style:'height:24px;padding:0 7px', textContent: FAN_EDIT_OPEN ? '閉じる' : '⚙ 編集/追加', onclick:()=>{ FAN_EDIT_OPEN = !FAN_EDIT_OPEN; renderInspector(); }}),
+          el('button', {class:'btn-sec', style:'height:24px;padding:0 7px', textContent:'↺', title:'初期値に戻す', onclick:()=>{ resetSimToProfileDefaults(CUR_PID); scheduleDynamicMesh(); scheduleBafflePreview(CUR_PID, SIM.c1, SIM.custom); renderInspector(); }})
+        )
+      ),
+      ...fanRows,
+      FAN_EDIT_OPEN ? el('button', {class:'btn-sec', textContent:'＋ 新規ファンを追加 (120mm)', onclick:()=>{
+        const list = ensureEditableFans();
+        const id = `custom_fan_${list.length + 1}`;
+        list.push({id, name:`追加ファン #${list.length+1}`, group:id, axis:1, dir:1, reversible:true, center:[cx0, cy0, cz0], size:120, bore:114, hub:43, thick:25, qmax:102, pmax:24, rpm0:1800, rpm:1300, noise_db:24.5, frame:true});
+        SIM.rpm[id] = 1300; SIM.dirs[id] = 1;
+        scheduleDynamicMesh(); renderInspector();
+      }}) : null,
+      ...fanDesignerCards
+    ));
 
-    // Freeform Baffle / Aero Shape Designer card
+    // Freeform Baffle Shape Designer card
     const addShapeRow = el('div', {style:'display:grid;grid-template-columns:1fr 1fr;gap:5px'},
       el('button', {class:'btn-sec', style:'height:26px;font-size:11px', textContent:'＋ 自由傾斜板', onclick:()=>{
         SIM.custom.push({type:'plate', x:cx0, y:cy0, z:cz0, width:90, length:120, thick:2.8, tilt_yz:15, tilt_xz:0, yaw_xy:0});
@@ -938,11 +959,11 @@ function renderInspector() {
     );
 
     secCards.push(el('div', {class:'sec-card'},
-      el('h3', {textContent: wt ? 'エアロパーツ・自由形状 (STL出力可)' : '3Dプリント整流板・自由形状デザイナー'}),
+      el('h3', {textContent:'3Dプリント整流板・自由形状デザイナー'}),
       ...bafRows,
       addShapeRow,
       ...customCards,
-      el('button', {class:'btn-sec', textContent:'⬇ 220×220mm対応 水密STLキット書き出し', onclick:async()=>{
+      el('button', {class:'btn-sec', textContent:'⬇ 210×210mm自動分割 水密STLキット書き出し', onclick:async()=>{
         try {
           const r = await api('/api/export_stl', {profile_id:CUR_PID, c1_modules:SIM.c1, custom_plates:SIM.custom});
           toast(`STL ${r.count}パーツを保存: ${r.path}`, 5000);
@@ -950,16 +971,15 @@ function renderInspector() {
       }})
     ));
 
-    if (!wt || Object.keys(prof.watts || {}).length > 0) {
-      const heat = el('div', {class:'sec-card'}, el('h3', {textContent:'発熱量・室温'}));
-      for (const [hid, wDef] of Object.entries(prof.watts || {})) {
-        const mx = hid === 'gpu' ? 750 : Math.max(350, Math.round(wDef * 2.5));
-        heat.append(mkSlider(hid.toUpperCase(), 0, mx, 5, SIM.watts[hid] ?? wDef, v=>v+' W', v=>{ SIM.watts[hid]=v; }));
-      }
-      heat.append(mkSlider('室温', 5, 40, .5, SIM.room, v=>v+' ℃', v=>{ SIM.room=v; }));
-      secCards.push(heat);
+    const heat = el('div', {class:'sec-card'}, el('h3', {textContent:'発熱量・室温'}));
+    for (const [hid, wDef] of Object.entries(prof.watts || {})) {
+      const mx = hid === 'gpu' ? 750 : Math.max(350, Math.round(wDef * 2.5));
+      heat.append(mkSlider(hid.toUpperCase(), 0, mx, 5, SIM.watts[hid] ?? wDef, v=>v+' W', v=>{ SIM.watts[hid]=v; }));
     }
+    heat.append(mkSlider('室温', 5, 40, .5, SIM.room, v=>v+' ℃', v=>{ SIM.room=v; }));
+    secCards.push(heat);
 
+    secCards.push(advCard);
     secCards.push(runCard);
     body.replaceChildren(...secCards);
   }

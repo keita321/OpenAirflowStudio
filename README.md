@@ -12,22 +12,21 @@ AIエージェント（Claude Code / Gemini / Codex / Cursor など）と組み�
 
 ## 主な特徴
 
-- **独自実装のGPU熱流体ソルバー**（`solver/`、MITライセンス）
-  - D3Q19 ハイブリッド正則化-TRT（`Λ = 3/16`）LBM＋**3D厳密ユークリッド壁距離（EDT）連続 $y^+$ Van Driest 壁面減衰** Smagorinsky LES（最大24個の熱交換器／発熱部品に対応）
-  - 対称ペアモーメント縮約＋ワープコアレス 3D ワークグループ（`64×2×1`）＋オプトイン **Shifted-FP16 モード（`--fp16` / `OAF_FP16=1`）** で **約2.0倍高速・VRAM半減**（既定は厳密 FP32）
-  - ファンは静圧と風量の特性曲線（P-Q）とランキン渦コア付き旋回流で表現し、背圧に応じた実風量を計算
-  - フィルター、メッシュ、フィンは3軸方向別の圧力損失（Idelchik多孔質モデル）で表現（壁密着ファンでもフィルター抵抗を厳密保護）
-  - 質量流束整合の3次精度 Koren TVD 温度移流拡散、半陰解法による安定な熱交換器・パネル放熱、浮力を計算
-  - RTX 5090 で FP32 時に 4mm 格子が数十秒〜、Shifted-FP16（`--fp16`）で約 2× 高速化（2.5mm 超微細格子や大量スイープに最適）
-- **3D可視化＆インタラクティブ設計アプリ**（`studio/`、ブラウザーで動作）
-  - 最大50万粒の流線、X/Y/Z温度・流速断面、2つの結果のA/B瞬間比較
+- **ゼロ依存・超高速 OpenCL GPU 熱流体ソルバー v2.1**（`solver/`、MITライセンス）
+  - D3Q19 ハイブリッド正則化-TRT（`Λ = 3/16`）LBM ＋ **Vreman (2004) SGS LES** 既定（`OAF_SGS=vreman|smag|wale`；3D厳密ユークリッド壁距離 EDT 連続 $y^+$ Van Driest 減衰 Smagorinsky / WALE も切替可、最大24個の熱交換器に対応）
+  - **単一格子 AA-Pattern ストリーミング（`OAF_AA_PATTERN=1`）＋32チャンク並列 HX 縮約＋ロックフリー境界診断**により、従来2面方式比で **ポピュレーション VRAM 50% 削減**（RTX 5090 `dx=4mm` で FP32 `268→134 MB` / FP16 `134→67 MB`）・最終計測（`runs/final_v21_accuracy_bench.json`）で **FP32 `6,063.5 MLUPS` / `921.7 GB/s` [理論帯域比 `51.4%`]、オプトイン Shifted-FP16 `--fp16` で `9,540.1 MLUPS` / `725.0 GB/s` [理論帯域比 `40.5%`, `1.57×`]**（`cl_khr_fp16` 自動検出＆フォールバック対応）
+  - ファンは9ノット単調 Hermite（Fritsch-Carlson）P-Q 特性曲線とランキン渦コア旋回流で表現し、背圧に応じた実風量を計算
+  - フィルター（材質プリセット対応）、メッシュ、フィンは3軸異方性 Darcy-Forchheimer 抵抗（貫流法線速度基準 `OAF_HX_MODE=normal`）で表現し、壁密着ファンでもパネルフィルター抵抗を厳密保護
+  - 質量流束整合の3次精度 Koren TVD 温度移流拡散、半陰解法による無条件安定な熱交換器・パネル放熱、Boussinesq 浮力、およびオプトイン内部熱放射（`OAF_RAD=1`）・異方性基板熱伝導（`OAF_PCB=1`）に対応
+- **3D可視化＆インタラクティブ設計デスクトップアプリ v2.1**（`studio/`、npm不要・ゼロ外部依存 WebGL2）
+  - 最大50万粒のGPU流線、X/Y/Z温度断面ヒートマップ、**不確かさ閾値（±1.5℃ / ±3.0℃）と自己相関考慮 Batch Means ±95%CI・LES-IQ を明示する「計算値」A/B比較 HUD**
+  - **格子プリセット `4mm / 3mm / 2.5mm / 極限 2.0mm`**、実行中ライブ進捗・ソルバーログ表示、**ワンクリック「プロファイル密閉・開口・水密STL検査」（`/api/validate`）**
   - **ファン自由デザイナー**：ファンの追加・削除・位置移動・サイズ変更（`80〜200mm` プリセット）・風量/静圧/向き/回転数をリアルタイム 3D プレビュー付きで編集
-  - **自由形状整流板＆エアロデザイナー**：3軸回転傾斜板・ブロック/ダクト壁・Catmull-Rom 曲面リブ/翼・M4ファンフランジを好きな場所に配置し、**220×220mmプリンター対応の水密（2-manifold）STLキット**へ自動分割・一括書き出し（`studio/stl_builder.py`）
-  - **汎用3D風洞モード（車・バイク・任意 `.stl` インポート対応）**：PCケース以外にも、車・バイク・ウイング・ヘルメット等の `.stl` 3Dモデルを読み込んで風速（km/h）・抗力係数 `Cd`・ダウンフォース `Cl`・後流減速をGPUで可視化＆比較
-  - **多点 P-Q ファン曲線（9ノット単調 Hermite スプライン）＋自動パレート最適化（`scripts/auto_optimize.py`）**：メーカー実測 P-Q 曲線（ストール屈曲点含む）と、FP16 高速スクリーニング→FP32 厳密検証の冷却×静音パレート探索に対応
-- **PCケースも汎用風洞も1つのJSON（＋任意STL）で定義**（`profiles/`）
-  - JSONから計算格子と3D表示を自動生成（CADデータ不要、任意のZ原点・`desk_gap` に対応）
-  - PCケース3テンプレート（パノラマ360水冷・前面メッシュATX空冷・小型mATX水冷）＋ **風洞空力2テンプレート（スポーツカー1/10・スポーツバイク1/5）** を同梱
+  - **自由形状整流板デザイナー**：3軸回転傾斜板・ブロック/ダクト壁・Catmull-Rom 曲面リブ・M4ファンフランジを配置し、**210×210mmベッド対応・段付きラップジョイント自動分割の水密（2-manifold）STLキット**へ一括書き出し（`studio/stl_builder.py`）
+  - **自動パレート最適化（`scripts/auto_optimize.py`）＆ Morris 感度解析（`scripts/sensitivity.py`）**：FP16 高速スクリーニング → FP32 厳密検証の冷却×静音パレート探索に対応
+- **PCケースを1つのJSONで定義**（`profiles/`）
+  - JSONから計算格子（1D/サブボックス高速化により 80〜170ms で構築）と3D表示メッシュを自動生成（外部CADデータ不要、任意のZ原点・`desk_gap` に対応）
+  - PCケース3テンプレート（パノラマ360水冷・前面メッシュATX空冷・小型mATX水冷）を同梱
 
 ---
 
@@ -63,10 +62,10 @@ pip install -r requirements.txt
 #    ※Windows等で g++ / clang++ がない場合は `pip install ziglang` だけで自動ビルドできます
 python solver/build.py
 
-# 使用するOpenCLデバイスを指定したい場合（任意）
-# OAF_DEVICE=AMD python scripts/run_benchmark.py ...
+# ソルバー環境変数一覧の確認（任意）
+# ./solver/bin/pc_cfd_gpu --help
 
-# 3. 3Dアプリを起動
+# 3. 3Dデスクトップアプリを起動
 python studio/server.py
 ```
 
@@ -75,7 +74,7 @@ python studio/server.py
 # プロファイルの密閉性・STL水密性を診断し、クーラー基準風速 u_ref を自動較正
 python scripts/validate_profile.py --profile profiles/atx_mesh_aircooled.json --calibrate-uref --write
 
-# 前面メッシュATX空冷テンプレートを4mm格子で計算（高速探索には --fp16 を付与すると約2倍高速・VRAM半減）
+# 前面メッシュATX空冷テンプレートを4mm格子で計算（高速探索には --fp16 で約1.5〜1.6倍高速・VRAMさらに半減）
 python scripts/run_benchmark.py --profile profiles/atx_mesh_aircooled.json --dx 4 --seconds 10 --tag atx_base
 python scripts/run_benchmark.py --profile profiles/atx_mesh_aircooled.json --dx 2.5 --seconds 10 --tag atx_fine --fp16
 
@@ -85,12 +84,14 @@ python scripts/auto_optimize.py --profile profiles/atx_mesh_aircooled.json --dx 
 
 5mm格子はGPU吸気が約4℃ずれることがあるため、最終判断には4mm以下を使ってください。
 
-### 計算を自分で確かめる
+### 計算と精度・不確かさを自分で確かめる
 ```bash
-python tests/run_tests.py                                                # 流体・熱力学解析解、多点P-Q、STL2多様体、風洞空力など全24項目の自動テスト
-python scripts/fan_bench.py                                              # 仮想試験機でファンの特性曲線を確認（全36点 最大偏差6.8%）
-python scripts/convergence.py --profile profiles/my_custom_pc.json       # 格子の細かさによる差
-python scripts/compare_measurement.py --profile profiles/my_custom_pc.json --measured my_measurement.json --fit-ua  # 実測比較・ua較正（手順: docs/real_pc_calibration.md）
+python tests/run_tests.py                                                # 解析解・STL2多様体・GCI・BatchMeans・Server APIなど全33項目の自動テスト
+python scripts/accuracy_bench.py                                         # Poiseuille/TRT/LES/Koren-TVD解析ベンチ＆GPU帯域効率計測
+python scripts/fan_bench.py                                              # 仮想試験機でファンの特性曲線を確認（全36点 最大偏差 ~6.9%）
+python scripts/convergence.py --profile profiles/atx_mesh_aircooled.json --dx 4.5,3.3,2.5  # Celik(2008) GCI ＋ Batch Means 95%CI ＋ LES-IQ
+python scripts/sensitivity.py --profile profiles/atx_mesh_aircooled.json --method morris --trajectories 3 --fp16  # Morris感度ランキング
+python scripts/compare_measurement.py --profile profiles/my_custom_pc.json --hwinfo-csv run1.csv,run2.csv --fit-ua  # 実測比較・LOO-CV較正（手順: docs/real_pc_calibration.md）
 ```
 
 ---
@@ -101,7 +102,7 @@ python scripts/compare_measurement.py --profile profiles/my_custom_pc.json --mea
 
 1. [prompts/01_create_my_pc.md](./prompts/01_create_my_pc.md) — ケース型番・パーツ構成・写真から自分のPC用JSONプロファイルを作成＆自動較正
 2. [prompts/02_optimize_airflow.md](./prompts/02_optimize_airflow.md) — ファンの向き・回転数・整流板をGPUで比較
-3. [prompts/03_design_baffle_stl.md](./prompts/03_design_baffle_stl.md) — 3Dプリンター（220×220mm対応・M4ネジ穴・2多様体）でそのまま印刷できるSTLキットを書き出し
+3. [prompts/03_design_baffle_stl.md](./prompts/03_design_baffle_stl.md) — 3Dプリンター（210×210mm自動分割・M4ネジ穴・2多様体）でそのまま印刷できるSTLキットを書き出し
 
 ---
 

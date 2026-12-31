@@ -36,11 +36,15 @@ typedef cl_bitfield cl_device_type;
 #define CL_DEVICE_TYPE_ALL        0xFFFFFFFFu
 #define CL_DEVICE_TYPE            0x1000
 #define CL_DEVICE_NAME            0x102B
+#define CL_DEVICE_EXTENSIONS      0x1030
 #define CL_DEVICE_HOST_UNIFIED_MEMORY 0x1035
 #define CL_PROGRAM_BUILD_LOG      0x1183
 #define CL_MEM_READ_WRITE         (1u << 0)
 #define CL_MEM_READ_ONLY          (1u << 2)
 #define CL_MEM_COPY_HOST_PTR      (1u << 5)
+#define CL_QUEUE_PROFILING_ENABLE (1u << 1)
+#define CL_PROFILING_COMMAND_START 0x1282
+#define CL_PROFILING_COMMAND_END   0x1283
 
 #if defined(_WIN32)
 #define CLAPI __stdcall
@@ -74,10 +78,17 @@ typedef void (CLAPI *cl_prog_cb)(cl_program, void*);
     X(cl_kernel, clCreateKernel, (cl_program, const char*, cl_int*)) \
     X(cl_mem, clCreateBuffer, (cl_context, cl_mem_flags, size_t, void*, cl_int*)) \
     X(cl_int, clReleaseMemObject, (cl_mem)) \
+    X(cl_int, clReleaseKernel, (cl_kernel)) \
+    X(cl_int, clReleaseProgram, (cl_program)) \
+    X(cl_int, clReleaseCommandQueue, (cl_command_queue)) \
+    X(cl_int, clReleaseContext, (cl_context)) \
     X(cl_int, clSetKernelArg, (cl_kernel, cl_uint, size_t, const void*)) \
     X(cl_int, clEnqueueNDRangeKernel, (cl_command_queue, cl_kernel, cl_uint, const size_t*, const size_t*, const size_t*, cl_uint, const cl_event*, cl_event*)) \
     X(cl_int, clEnqueueReadBuffer, (cl_command_queue, cl_mem, cl_bool, size_t, size_t, void*, cl_uint, const cl_event*, cl_event*)) \
-    X(cl_int, clFinish, (cl_command_queue))
+    X(cl_int, clFinish, (cl_command_queue)) \
+    X(cl_int, clWaitForEvents, (cl_uint, const cl_event*)) \
+    X(cl_int, clReleaseEvent, (cl_event)) \
+    X(cl_int, clGetEventProfilingInfo, (cl_event, cl_uint, size_t, void*, size_t*))
 
 #define CL_DECL(R, N, A) static R (CLAPI *N) A = nullptr;
 CL_FUNCS(CL_DECL)

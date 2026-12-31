@@ -62,6 +62,8 @@ def main():
     ap.add_argument("--verify-fp32", type=int, default=2, help="Re-verify top N Pareto configs in exact FP32 (0=skip)")
     ap.add_argument("--verify-seconds", type=float, default=10.0, help="Simulation seconds for Stage 2 FP32 verification")
     ap.add_argument("--export-air", action="store_true", help="Export .air files for verified Pareto winners into results/")
+    ap.add_argument("--include-gpu-noise", action="store_true", help="optimize against system noise including GPU fans")
+    ap.add_argument("--proximity-noise", action="store_true", help="include literature-based fan proximity acoustic penalty")
     ap.add_argument("--json", default="", help="Optional output JSON report path")
     args = ap.parse_args()
 
@@ -106,6 +108,11 @@ def main():
             baffles=baffles or None,
             fp16=fp16,
         )
+        noise_key = "noise_db"
+        if args.include_gpu_noise and args.proximity_noise:
+            noise_key = "system_noise_prox_db"
+        elif args.include_gpu_noise:
+            noise_key = "system_noise_db"
         row = {
             "label": label,
             "flips": list(flip_groups),
@@ -113,7 +120,9 @@ def main():
             "baffles": list(mod_keys),
             "fp16": fp16,
             "wall_s": round(time.time() - t0, 1),
-            "noise_db": round(float(o["noise_db"]), 2),
+            "noise_db": round(float(o.get(noise_key, o["noise_db"])), 2),
+            "case_noise_db": round(float(o["noise_db"]), 2),
+            "system_noise_db": round(float(o.get("system_noise_db", o["noise_db"])), 2),
             "sum_rpm": int(o["sum_rpm"]),
             "Thx_gpu": round(float(o["Thx_gpu"]), 2),
             "Thx_rad": round(float(o["Thx_rad"]), 2),

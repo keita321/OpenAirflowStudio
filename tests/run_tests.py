@@ -1,9 +1,9 @@
 """Self-checks for the geometry builder, 2-manifold STL engine, and GPU thermal-fluid solver.
 
-  python tests/run_tests.py          geometry + STL + physics (20 tests, needs the built solver)
+  python tests/run_tests.py          geometry + STL + physics + API (33 tests, needs the built solver)
   python tests/run_tests.py --cpu    geometry + STL only (no GPU required)
 """
-import copy, sys, tempfile, traceback
+import copy, os, struct, subprocess, sys, tempfile, traceback
 from pathlib import Path
 import numpy as np
 from scipy.ndimage import label
@@ -13,9 +13,7 @@ sys.path[:0] = [str(ROOT / "studio"), str(ROOT / "scripts")]
 import profile_engine as pe
 import stl_builder as sb
 
-ALL_PROFILES = {p.stem: pe.load_profile(p) for p in sorted((ROOT / "profiles").glob("*.json"))}
-PROFILES = {k: v for k, v in ALL_PROFILES.items() if str(v.get("mode", "pc_case")).lower() != "wind_tunnel"}
-WT_PROFILES = {k: v for k, v in ALL_PROFILES.items() if str(v.get("mode", "pc_case")).lower() == "wind_tunnel"}
+PROFILES = {p.stem: pe.load_profile(p) for p in sorted((ROOT / "profiles").glob("*.json"))}
 GRIDS = (6.0, 5.0, 4.0, 3.0, 2.5)
 CPU_TESTS = {
     "test_case_is_sealed_except_for_declared_openings",
@@ -28,6 +26,13 @@ CPU_TESTS = {
     "test_baffle_stls_are_2manifold_split_and_support_all_axes",
     "test_grid_pitch_resilience_custom_profiles",
     "test_custom_fans_and_freeform_shapes_stl_2manifold",
+    "test_physics_models_filter_radiation_pcb_compact",
+    "test_celik_gci_analytic_and_edge_cases",
+    "test_parse_hwinfo_csv_steady_and_drift",
+    "test_batch_means_ci_properties",
+    "test_read_out_and_env_isolation",
+    "test_modular_reexports_and_air_header_cache",
+    "test_server_api_endpoints_and_security",
 }
 
 
@@ -342,7 +347,7 @@ def test_override_precedence_unknown_warnings_and_many_exchangers():
             "id": f"extra_ic_{idx}", "label": f"IC{idx}",
             "box": [-95, -65, -160, -110, z0, z0 + 12], "watts": 1.0, "area_cm2": 30, "length_mm": 30
         })
-    o, x = pe.simulate(prof, dx=6.0, seconds=2.0, tag="unit_13hx")
+    o, x = pe.simulate(prof, dx=5.0, seconds=2.0, tag="unit_13hx")
     assert len(x["c"].hW) == 13 and np.isfinite(o["Thx_gpu"])
 
 
@@ -498,46 +503,309 @@ def test_multipoint_pq_fan_curve():
     assert abs(p - p_ref) / Pm < 0.08, f"multi-point P-Q err {100*(p-p_ref)/Pm:+.2f}% of Pmax"
 
 
-def test_wind_tunnel_car_bike_and_stl_voxelizer():
-    """v2.0 universal wind-tunnel mode (car & motorcycle demos + external binary STL voxelizer)
-    produces valid aerodynamics (positive drag Cd_p, wake deficit, rear wing downforce increase) and .air export."""
-    assert "wind_tunnel_car_aero" in WT_PROFILES and "wind_tunnel_bike_aero" in WT_PROFILES
-    # 1. Verify external binary STL load + transform + voxelize on a synthetic wedge STL
-    with tempfile.TemporaryDirectory() as td:
-        stl_fn = Path(td) / "wedge.stl"
-        tris_w = sb.box_tris(-40, 40, -60, 60, 0, 30)
-        sb.write_binary_stl(stl_fn, tris_w, "test wedge")
-        loaded = sb.load_stl_tris(stl_fn)
-        assert len(loaded) == len(tris_w)
-        xf = sb.transform_tris(loaded, center=(0, 0, 0), target_length_mm=160.0, rot_deg=(0, 0, 0), ground_z=10.0)
-        pts = xf.reshape(-1, 3)
-        assert abs(pts[:, 2].min() - 10.0) < 1e-4 and abs((pts[:, 1].max() - pts[:, 1].min()) - 160.0) < 1e-3
-        # Build bike wind tunnel with external STL attached
-        c_b, Xb, Yb, Zb, Ib, *_ = pe.build_from_profile(
-            WT_PROFILES["wind_tunnel_bike_aero"], dx=6.0,
-            stl_objects=[{"path": str(stl_fn), "center": [0, 0, 0], "length_mm": 140.0, "ground_z": 12.0}],
-        )
-        assert Ib["aero_obj"].sum() > 100
-        # Verify display mesh builds cleanly for both car & bike wind tunnels
-        for nm, pr in WT_PROFILES.items():
-            m = pe.generate_display_mesh(pr)
-            assert len(m["mesh"]) > 0, f"{nm} produced empty display mesh"
+def test_physics_models_filter_radiation_pcb_compact():
+    """Deterministic unit test for dust filter presets, occluded radiation, PCB CHT balance, and compact 2R."""
+    import physics_models as pm
+    k0, d0, lbl0 = pm.resolve_dust_filter(False)
+    assert k0 == 0.0 and d0 == 0.0 and lbl0 is None
+    k1, d1, lbl1 = pm.resolve_dust_filter("fine_nylon", opening_scale=1.5)
+    assert lbl1 == "fine_nylon" and k1 > 0.0 and d1 > 0.0
+    k2, d2, lbl2 = pm.resolve_dust_filter({"K": 4.0, "D": 2.0, "scale": 0.5})
+    assert lbl2 == "custom" and abs(k2 - 2.0) < 1e-9 and abs(d2 - 1.0) < 1e-9
 
-    # 2. Run GPU wind-tunnel aero test on sports car (baseline vs GT wing)
-    car = WT_PROFILES["wind_tunnel_car_aero"]
-    o_base, x_base = pe.simulate(car, dx=6.0, seconds=0.8, tag="unit_wt_car_base", wind_speed_ms=15.0, fp16=True)
-    wing_prims = car["baffle_modules"]["gt_wing"]["primitives"]
-    o_wing, _ = pe.simulate(car, dx=6.0, seconds=0.8, tag="unit_wt_car_wing", baffles=wing_prims, wind_speed_ms=15.0, fp16=True)
-    ae0, ae1 = o_base["aero"], o_wing["aero"]
-    assert ae0["drag_N"] > 0.0 and 0.1 < ae0["Cd_p"] < 2.5, f"unexpected car drag/Cd: {ae0}"
-    assert ae0["wake_deficit_pct"] > 5.0, f"expected measurable rear wake deficit: {ae0}"
-    assert ae1["downforce_N"] > ae0["downforce_N"], f"GT wing should add downforce: base={ae0['downforce_N']} vs wing={ae1['downforce_N']}"
-    # Verify .air export works in wind-tunnel mode
+    prof = copy.deepcopy(PROFILES["atx_mesh_aircooled"])
+    if not prof.get("components"):
+        prof["components"] = [{"id": "vrm", "watts": 25.0, "box": [180, 200, 300, 360, 260, 330]}]
+    metrics = {"Thx_gpu": 25.0, "Thx_rad": 22.0, "Tvrm": 18.0, "Tmem": 12.0, "Tcase_avg": 7.0}
+    rad = pm.compute_internal_radiation(prof, metrics, n_rays=800, seed=7)
+    assert rad["enabled"] and rad["assumed_emissivity"]
+    vf_sum = sum(rad["view_factors"].values())
+    assert 0.85 <= vf_sum <= 1.01, f"bad view-factor sum: {vf_sum}"
+    assert rad["Q_rad_total_W"] > 0.0
+
+    # Synthetic uniform field for PCB CHT conservation test
+    X = np.linspace(prof["interior"]["x"][0], prof["interior"]["x"][1], 20)
+    Y = np.linspace(prof["interior"]["y"][0], prof["interior"]["y"][1], 24)
+    Z = np.linspace(prof["interior"]["z"][0], prof["interior"]["z"][1], 24)
+    sh = (len(Z), len(Y), len(X))
+    r_syn = {"T": np.full(sh, 8.0, dtype=np.float32),
+             "u": [np.full(sh, 0.0, dtype=np.float32), np.full(sh, 1.0, dtype=np.float32), np.full(sh, 0.0, dtype=np.float32)]}
+    pcb = pm.solve_anisotropic_pcb_cht(prof, r_syn, X, Y, Z, dx_pcb_mm=15.0)
+    assert pcb["enabled"] and pcb["balance_err_pct"] < 1e-3, f"PCB energy mismatch: {pcb}"
+    assert pcb["T_pcb_max_C"] > pcb["T_pcb_avg_C"] >= 8.0
+
+    prof["components"][0].update({"r_ca": 1.2, "r_jc": 0.4, "r_jb": 0.8, "assumed": True})
+    net = pm.eval_compact_thermal_network(prof, {"T_vrm": 15.0, "pcb": pcb})
+    cid0 = prof["components"][0]["id"]
+    assert cid0 in net and net[cid0]["T_j_2r_est_C"] > 15.0 and net[cid0]["assumed"] is True
+
+
+def test_celik_gci_analytic_and_edge_cases():
+    """Deterministic unit test for convergence.celik_gci on exact 2nd-order sequence and edge cases."""
+    import convergence as cv
+    # Exact phi(h) = 20.0 + 1.5 * h^2 on h = 1.0, 1.5, 2.25 (r = 1.5 >= 1.3)
+    g = cv.celik_gci(1.0, 1.5, 2.25, 20.0 + 1.5 * 1.0**2, 20.0 + 1.5 * 1.5**2, 20.0 + 1.5 * 2.25**2)
+    assert g["regime"] == "monotone_conv", g
+    assert abs(g["p_obs"] - 2.0) < 0.05, g
+    assert abs(g["phi_ext"] - 20.0) < 0.05, g
+    assert g["gci_fine_C"] > 0.0
+    # Identical values -> converged, zero GCI
+    g0 = cv.celik_gci(2.5, 3.3, 4.5, 18.0, 18.0, 18.0)
+    assert g0["regime"] == "converged" and g0["gci_fine_C"] == 0.0
+    # Oscillatory convergence
+    go = cv.celik_gci(1.0, 1.5, 2.25, 10.0, 10.5, 9.0)
+    assert go["regime"] == "oscillatory_conv"
+
+
+def test_parse_hwinfo_csv_steady_and_drift():
+    """Deterministic unit test for HWiNFO64 CSV parser including repeated footer header and drift flag."""
+    import compare_measurement as cm
     with tempfile.TemporaryDirectory() as td:
-        air_fn = Path(td) / "wt_car.air"
-        pe.export_air_profile(air_fn, "WT Car", car, x_base["r"], x_base["c"], x_base["X"], x_base["Y"], x_base["Z"],
-                              o_base, x_base["rpm"], x_base["dirs"], {})
-        assert air_fn.is_file() and air_fn.stat().st_size > 1000
+        p = Path(td) / "steady.csv"
+        lines = ["Date,Time,GPU Temperature [°C],CPU (Tctl/Tdie) [°C],GPU Power [W],CPU Package Power [W],Case Fan [RPM]"]
+        for i in range(16):
+            lines.append(f"28.12.2026,12:{i:02d}:00,{65.0 + 0.01*i:.2f},{70.0 + 0.01*i:.2f},400.0,120.0,1100")
+        lines.append(lines[0])  # HWiNFO repeated footer header
+        p.write_text("\n".join(lines), encoding="utf-8")
+        res = cm.parse_hwinfo_csv(p, window_min=3.0, max_drift_c_per_min=0.3)
+        assert res["steady"] is True and res["minutes"] >= 14.0
+        assert abs(res["measured"]["gpu"] - 65.14) < 0.1 and abs(res["watts"]["gpu"] - 400.0) < 0.1
+        # Air thermocouple column detection
+        p2 = Path(td) / "drifting.csv"
+        lines2 = ["Date,Time,GPU Temperature [°C],GPU Intake Air [°C],GPU Power [W]"]
+        for i in range(16):
+            lines2.append(f"28.12.2026,12:{i:02d}:00,{50.0 + 1.0*i:.2f},{30.0 + 0.02*i:.2f},300.0")
+        p2.write_text("\n".join(lines2), encoding="utf-8")
+        r2 = cm.parse_hwinfo_csv(p2, window_min=3.0, max_drift_c_per_min=0.3)
+        assert r2["steady"] is False and r2["drift_c_per_min"] > 0.5
+
+
+def test_batch_means_ci_properties():
+    """Deterministic unit test for autocorrelation-aware Batch Means 95% CI & stationarity check."""
+    c_const = pe.batch_means_ci([10.0] * 20)
+    assert c_const["ci95"] == 0.0 and c_const["stationary"] is True
+    rng = np.random.default_rng(123)
+    iid = 20.0 + rng.normal(0.0, 0.4, size=64)
+    c_iid = pe.batch_means_ci(iid)
+    assert c_iid["stationary"] is True and c_iid["ci95"] is not None and 0.05 < c_iid["ci95"] < 0.35
+    # Strongly correlated AR(1) series must have lower N_eff and wider CI than i.i.d. of same std
+    ar = np.zeros(64)
+    for i in range(1, 64):
+        ar[i] = 0.8 * ar[i - 1] + rng.normal(0.0, 0.4)
+    ar = 20.0 + (ar - ar.mean()) / ar.std(ddof=1) * iid.std(ddof=1)
+    c_ar = pe.batch_means_ci(ar)
+    assert c_ar["n_eff"] < c_iid["n_eff"] and c_ar["ci95"] > c_iid["ci95"], (c_iid, c_ar)
+    # Linear ramp must fail stationarity check
+    c_ramp = pe.batch_means_ci(np.linspace(10.0, 20.0, 20))
+    assert c_ramp["stationary"] is False and c_ramp["drift"] > 4.0
+
+
+def test_read_out_and_env_isolation():
+    """Streaming read_out() exactness, zero os.environ mutation, and 1D-sliced probe/twoway parity."""
+    nx, ny, nz = 6, 5, 4
+    N = nx * ny * nz
+    us, dx, ho = 40.0, 0.004, 123.4
+    qa = np.linspace(0.01, 0.32, 32, dtype=np.float64)
+    fields = [np.linspace(0.1 * (i + 1), 1.0 + 0.1 * i, N, dtype=np.float32) for i in range(5)]
+    tr = np.zeros(50, dtype=np.float64)
+    tr[0], tr[1], tr[2], tr[26] = 0.05, 0.05, 22.5, 95.0
+    with tempfile.TemporaryDirectory() as td:
+        fn = Path(td) / "syn.out"
+        with open(fn, "wb") as f:
+            f.write(struct.pack("3i", nx, ny, nz))
+            f.write(struct.pack("4d", 100.0, us, dx, ho))
+            f.write(qa.tobytes())
+            for a in fields:
+                f.write(a.tobytes())
+            f.write(b"OAF3")
+            f.write(tr.tobytes())
+        r = pe.read_out(fn, rho=1.2)
+        assert r["u"][0].shape == (nz, ny, nx)
+        assert np.allclose(r["u"][0].ravel(), fields[0] * us, rtol=1e-6)
+        assert np.allclose(r["p"].ravel(), fields[3] * (us * us / 3.0 * 1.2), rtol=1e-6)
+        assert np.allclose(r["T"].ravel(), fields[4], rtol=1e-6)
+        assert abs(r["hxT"][0] - 22.5) < 1e-9 and abs(r["hxUA"][0] - 95.0) < 1e-9
+
+    # Ensure build_from_profile / analyze_profile accept explicit flags without mutating os.environ
+    env_before = {k: os.environ.get(k) for k in ("OAF_HX_ZONES", "OAF_RAD", "OAF_PCB")}
+    prof = copy.deepcopy(PROFILES["atx_mesh_aircooled"])
+    c, X, Y, Z, I, F, hm, totW, ur, ud = pe.build_from_profile(prof, dx=6.0, hx_zones=3)
+    assert len(hm["gpu"].get("sub_indices", [])) == 3
+    sh = c.sh
+    r_syn = {
+        "u": [np.zeros(sh, np.float32), np.ones(sh, np.float32), np.zeros(sh, np.float32)],
+        "p": np.zeros(sh, np.float32), "T": np.full(sh, 10.0, np.float32),
+        "Q": np.zeros(32), "ho": totW, "dx": c.dx, "nav": 10.0,
+        "vin": 0.05, "vout": 0.05, "hxT": np.full(24, 25.0), "hxUA": np.full(24, 80.0),
+    }
+    o = pe.analyze_profile(prof, r_syn, c, X, Y, Z, I, F, hm, totW, ur, ud, rad_on=True, pcb_on=True)
+    assert o.get("radiation", {}).get("enabled") and o.get("pcb", {}).get("enabled")
+    assert {k: os.environ.get(k) for k in env_before} == env_before
+
+
+def test_aa_pattern_matches_two_grid_exact():
+    """Single-grid AA-pattern (OAF_AA_PATTERN=1) must match two-grid (OAF_AA_PATTERN=0) on analytical ducts."""
+    import accuracy_bench as ab
+    p0 = ab.bench_poiseuille_wide(sec=1.5, env_extra={"OAF_AA_PATTERN": "0"})
+    p1 = ab.bench_poiseuille_wide(sec=1.5, env_extra={"OAF_AA_PATTERN": "1"})
+    assert abs(p1["l2_err_pct"] - p0["l2_err_pct"]) < 0.02, (p0, p1)
+    t0 = ab.bench_thermal_plume_tvd(sec=2.0, env_extra={"OAF_AA_PATTERN": "0"})
+    t1 = ab.bench_thermal_plume_tvd(sec=2.0, env_extra={"OAF_AA_PATTERN": "1"})
+    assert t1["min_T"] >= -1e-6 and abs(t1["energy_err_pct"] - t0["energy_err_pct"]) < 0.05, (t0, t1)
+
+
+def test_sealed_zero_bc_and_ntu_midpoint():
+    """A fully solid-walled cavity (n_bc==0) must solve cleanly, and OAF_HX_MODEL=ntu must avoid double-counting."""
+    c = pe.Case(12, 12, 12, 5e-3, us=40.0, gb=0.0, heat=1, bc=(1, 1, 1, 1, 1, 1), sponge=0)
+    c.fl[0, :, :] = c.fl[-1, :, :] = c.fl[:, 0, :] = c.fl[:, -1, :] = c.fl[:, :, 0] = c.fl[:, :, -1] = 1
+    with tempfile.TemporaryDirectory() as td:
+        b, o_fn = Path(td) / "zero_bc.bin", Path(td) / "zero_bc.out"
+        c.write(b)
+        pr = subprocess.run([str(pe.GPU_EXE), str(b), str(o_fn), "50", "25", "-"], capture_output=True, text=True)
+        assert pr.returncode == 0, pr.stderr
+
+    import accuracy_bench as ab
+    t_lump = ab.bench_thermal_plume_tvd(sec=2.0, env_extra={"OAF_HX_MODEL": "lumped"})
+    t_ntu = ab.bench_thermal_plume_tvd(sec=2.0, env_extra={"OAF_HX_MODEL": "ntu"})
+    assert t_ntu["min_T"] >= -1e-6 and abs(t_ntu["energy_err_pct"] - t_lump["energy_err_pct"]) < 0.2, (t_lump, t_ntu)
+
+
+
+def test_modular_reexports_and_air_header_cache():
+    """Verify modular studio/* split re-exports, explicit profile cooling metadata, and mtime-cached .air headers."""
+    import case_io, acoustics_pq, mesh_gen, stats_trace
+    required_syms = [
+        "Case", "read_out", "export_air_profile", "read_air_head_cached", "invalidate_air_head_cache",
+        "FAN_SIZE_PRESETS", "load_kex", "kex_for", "Kperf", "Klin", "plate_h", "build_pq_table",
+        "apply_custom_fans", "calc_profile_noise", "auto_us", "detect_cooling_mode",
+        "generate_display_mesh", "batch_means_ci", "_parse_les_iq", "parse_gpu_mlups",
+        "build_from_profile", "analyze_profile", "simulate",
+    ]
+    for sym in required_syms:
+        assert hasattr(pe, sym), f"Missing re-exported symbol on profile_engine: {sym}"
+
+    for pid, prof in PROFILES.items():
+        assert prof.get("cooling") in ("air", "liquid"), f"{pid} missing explicit cooling metadata"
+
+    prof = copy.deepcopy(PROFILES["matx_compact_aio240"])
+    c, X, Y, Z, I, F, hm, totW, ur, ud = pe.build_from_profile(prof, dx=6.0)
+    sh = c.sh
+    r_syn = {
+        "u": [np.zeros(sh, np.float32), np.full(sh, 0.5, np.float32), np.zeros(sh, np.float32)],
+        "p": np.zeros(sh, np.float32), "T": np.full(sh, 6.0, np.float32),
+        "Q": np.zeros(32), "ho": totW, "dx": c.dx, "nav": 10.0,
+        "vin": 0.04, "vout": 0.04, "hxT": np.full(24, 15.0), "hxUA": np.full(24, 70.0),
+    }
+    o = pe.analyze_profile(prof, r_syn, c, X, Y, Z, I, F, hm, totW, ur, ud)
+    with tempfile.TemporaryDirectory() as td:
+        air_p = Path(td) / "cache_test.air"
+        pe.export_air_profile(air_p, "CacheTest1", prof, r_syn, c, X, Y, Z, o, ur, ud,
+                              {k: v["watts"] for k, v in hm.items()}, studio_meta={"tag": "v1"})
+        h1 = case_io.read_air_head_cached(air_p)
+        h2 = case_io.read_air_head_cached(air_p)
+        assert h1["name"] == "CacheTest1" and h2["studio_meta"]["tag"] == "v1"
+        # Overwriting must invalidate / refresh header cache
+        pe.export_air_profile(air_p, "CacheTest2", prof, r_syn, c, X, Y, Z, o, ur, ud,
+                              {k: v["watts"] for k, v in hm.items()}, studio_meta={"tag": "v2"})
+        h3 = case_io.read_air_head_cached(air_p)
+        assert h3["name"] == "CacheTest2" and h3["studio_meta"]["tag"] == "v2"
+
+
+def test_server_api_endpoints_and_security():
+    """Verify Studio v2.1 HTTP APIs (/api/hello, /api/profiles, /api/validate, /api/delete_result, CSRF 403)."""
+    import json as _json
+    import threading as _th
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    import server as sv
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), sv.make_handler(0))
+    port = srv.server_address[1]
+    srv.RequestHandlerClass = sv.make_handler(port)
+    t = _th.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def _req(path, payload=None, headers=None):
+        hdrs = {"Host": f"127.0.0.1:{port}"}
+        if headers:
+            hdrs.update(headers)
+        data = None
+        if payload is not None:
+            data = _json.dumps(payload).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        rq = urllib.request.Request(base + path, data=data, headers=hdrs, method="POST" if payload is not None else "GET")
+        with urllib.request.urlopen(rq, timeout=10) as resp:
+            return resp.status, _json.loads(resp.read().decode("utf-8"))
+
+    tmp_air = sv.RESULTS_DIR / "_unit_test_temp_delete.air"
+    try:
+        code, hello = _req("/api/hello")
+        assert code == 200 and hello["version"] == "2.1.0" and "grid_2mm" in hello["features"]
+
+        code, profs = _req("/api/profiles")
+        assert code == 200 and "atx_mesh_aircooled" in profs and profs["atx_mesh_aircooled"]["cooling"] == "air"
+
+        code, job = _req("/api/job")
+        assert code == 200 and isinstance(job.get("log"), list)
+
+        code, val = _req("/api/validate", {
+            "profile_id": "atx_mesh_aircooled",
+            "grid": "fast",
+            "custom_plates": [{"type": "plate", "x": 0, "y": 0, "z": 180, "width": 80, "length": 100, "thick": 2.8}],
+        })
+        assert code == 200 and val["ok"] is True and val["stl_watertight"] is True and val["fluid_cells"] > 10000
+
+        # CSRF / cross-origin protection must reject foreign Origin with 403
+        try:
+            _req("/api/hello", headers={"Origin": "http://evil.example.com"})
+            raise AssertionError("Expected 403 for foreign Origin")
+        except urllib.error.HTTPError as he:
+            assert he.code == 403
+
+        # Delete endpoint must reject path traversal and protected showcase/ files
+        for bad_id in ("../README.md", "showcase/protected.air", "not_air.txt"):
+            try:
+                _req("/api/delete_result", {"id": bad_id})
+                raise AssertionError(f"Expected 400 for {bad_id}")
+            except urllib.error.HTTPError as he:
+                assert he.code == 400
+
+        # Delete endpoint must allow deleting a direct user .air file in RESULTS_DIR
+        sv.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_air.write_bytes(b"dummy")
+        code, dres = _req("/api/delete_result", {"id": tmp_air.name})
+        assert code == 200 and dres["ok"] is True and not tmp_air.exists()
+    finally:
+        tmp_air.unlink(missing_ok=True)
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_solver_cli_flags_and_streamed_simulate():
+    """Verify solver --help/--config, OAF_DIAG_NOATOMIC/OAF_PACK_META equivalence, and streamed simulate()."""
+    pr_h = subprocess.run([str(pe.GPU_EXE), "--help"], capture_output=True, text=True)
+    assert pr_h.returncode == 0 and "OAF_DIAG_NOATOMIC" in pr_h.stdout
+    pr_c = subprocess.run([str(pe.GPU_EXE), "--config"], capture_output=True, text=True)
+    assert pr_c.returncode == 0 and "[OAF config]" in pr_c.stdout
+
+    import accuracy_bench as ab
+    t_dn0 = ab.bench_thermal_plume_tvd(sec=1.5, env_extra={"OAF_DIAG_NOATOMIC": "0"})
+    t_dn1 = ab.bench_thermal_plume_tvd(sec=1.5, env_extra={"OAF_DIAG_NOATOMIC": "1"})
+    t_pm1 = ab.bench_thermal_plume_tvd(sec=1.5, env_extra={"OAF_PACK_META": "1"})
+    assert abs(t_dn1["energy_err_pct"] - t_dn0["energy_err_pct"]) < 0.05
+    assert abs(t_pm1["max_grad_y_K_per_m"] - t_dn1["max_grad_y_K_per_m"]) < 1e-2
+
+    prog_events, log_lines = [], []
+    prof = PROFILES["matx_compact_aio240"]
+    o, meta = pe.simulate(
+        prof, dx=6.0, seconds=1.2, tag="_unit_stream", fp16=True, trace=True,
+        progress_cb=lambda p, m: prog_events.append((p, m)),
+        log_cb=lambda ln: log_lines.append(ln),
+    )
+    assert len(prog_events) >= 2 and len(log_lines) >= 2
+    assert o.get("mlups", 0) > 0 and o.get("les_iq") is not None and o.get("stats_ci") is not None
 
 
 if __name__ == "__main__":

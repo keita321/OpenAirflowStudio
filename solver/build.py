@@ -52,9 +52,10 @@ def main():
         use_shell = isinstance(cmd, str)
         print("Building with:", cmd if use_shell else " ".join(cmd), flush=True)
         if subprocess.run(cmd, shell=use_shell).returncode == 0:
-            # Remove any duplicate bin/lbm_kernel.cl so solver/lbm_kernel.cl is the single source of truth
+            # Remove any duplicate bin/lbm_kernel.cl and temporary obj/pdb files
             (BIN_DIR / "lbm_kernel.cl").unlink(missing_ok=True)
             (BIN_DIR / "pc_cfd_gpu.obj").unlink(missing_ok=True)
+            (BIN_DIR / "pc_cfd_gpu.pdb").unlink(missing_ok=True)
             print(f"Build succeeded -> {OUT}")
             return 0
     sys.exit("Build failed. See the compiler output above.")

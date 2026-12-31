@@ -897,3 +897,31 @@ def tris_to_mesh_payload(tris, col=(115, 130, 148), max_tris=20000):
                     edges.append(prev[1]); edges.append(prev[2])
     E = np.asarray(edges[:24000], dtype=np.float32) if edges else np.zeros((0, 3), np.float32)
     return V, F, list(col), E
+
+
+def audit_stl_watertight(tris) -> dict:
+    """Verify 2-manifold watertightness of a triangle list [(v0, v1, v2), ...].
+    Every directed edge (a -> b) must appear once and its opposite (b -> a) once."""
+    from collections import Counter
+    if not tris:
+        return {"watertight": True, "triangles": 0, "boundary_edges": 0, "non_manifold_edges": 0}
+    q = lambda v: (round(float(v[0]) * 1000), round(float(v[1]) * 1000), round(float(v[2]) * 1000))
+    directed = Counter()
+    undirected = Counter()
+    for t in tris:
+        pts = [q(t[0]), q(t[1]), q(t[2])]
+        if pts[0] == pts[1] or pts[1] == pts[2] or pts[2] == pts[0]:
+            continue
+        for i in range(3):
+            a, b = pts[i], pts[(i + 1) % 3]
+            directed[(a, b)] += 1
+            undirected[(a, b) if a < b else (b, a)] += 1
+    boundary = sum(1 for c in undirected.values() if c == 1)
+    non_manifold = sum(1 for c in undirected.values() if c > 2)
+    winding_bad = sum(1 for (a, b), c in directed.items() if c != 1 or directed.get((b, a), 0) != 1)
+    return {
+        "watertight": boundary == 0 and non_manifold == 0 and winding_bad == 0,
+        "triangles": len(tris),
+        "boundary_edges": boundary,
+        "non_manifold_edges": non_manifold,
+    }
